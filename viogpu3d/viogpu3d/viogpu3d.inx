@@ -24,6 +24,10 @@ PnpLockdown     = 1
 
 [DestinationDirs]
 DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
+; The user-mode drivers run from the driver store: the Direct3D runtimes and the Vulkan loader load them by the full
+; paths below, and WOW64 does not redirect the driver store for x86 processes.
+VioGpu3d_Files_UserMode = 13
+VioGpu3d_Files_Vulkan = 13
 
 
 [SourceDisksNames]
@@ -31,6 +35,15 @@ DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
 
 [SourceDisksFiles]
 viogpu3d.sys = 1,,
+viogpu3d_umd.dll = 1,,
+viogpu3d_umd_x86.dll = 1,,
+viogpu3d_umd_notices.txt = 1,,
+viogpu3d_vkd3d.dll = 1,,
+viogpu3d_vkd3d_x86.dll = 1,,
+vulkan_virtio.dll = 1,,
+vulkan_virtio.json = 1,,
+vulkan_virtio_x86.dll = 1,,
+vulkan_virtio_x86.json = 1,,
 
 
 [Manufacturer]
@@ -45,10 +58,28 @@ viogpu3d.sys = 1,,
 [VioGpu3d_Files_Driver]
 viogpu3d.sys,,,2
 
+; The Direct3D 10, 11 and 12 driver, on DXVK, vkd3d-proton and Mesa's Venus Vulkan driver: one DLL for 64-bit
+; processes, one for x86 processes. vkd3d-proton (LGPL-2.1) stays a DLL of its own beside each, which the Direct3D 12
+; driver loads. The notices carry the licences of the third-party code in these drivers and in the Vulkan drivers
+; below, and where vkd3d-proton's source is.
+[VioGpu3d_Files_UserMode]
+viogpu3d_umd.dll,,,2
+viogpu3d_umd_x86.dll,,,2
+viogpu3d_vkd3d.dll,,,2
+viogpu3d_vkd3d_x86.dll,,,2
+viogpu3d_umd_notices.txt,,,2
+
+; Mesa's Venus Vulkan driver and its manifest, for 64-bit and for x86 processes.
+[VioGpu3d_Files_Vulkan]
+vulkan_virtio.dll,,,2
+vulkan_virtio.json,,,2
+vulkan_virtio_x86.dll,,,2
+vulkan_virtio_x86.json,,,2
+
 [VioGpu3d_Inst]
 Include=msdv.inf
 FeatureScore=FA
-CopyFiles=VioGpu3d_Files_Driver
+CopyFiles=VioGpu3d_Files_Driver,VioGpu3d_Files_UserMode,VioGpu3d_Files_Vulkan
 AddReg=VioGpu3d_DeviceSettings
 
 
@@ -72,8 +103,17 @@ AddReg = VioGpu3d_EventLog_Inst.AddReg
 HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
 HKR,,TypesSupported,%REG_DWORD%,7
 
+; The Direct3D runtimes read UserModeDriverName in the order D3D9, D3D10, D3D11, D3D12; the one driver fills every slot,
+; with OpenAdapter10_2 for D3D10 and D3D11 and OpenAdapter12 for D3D12. It has no D3D9 OpenAdapter. x86 processes read
+; UserModeDriverNameWow, in the same order. A driver that runs from the driver store names its DLLs there by full path
+; (%13%), on Windows 10 1607 and later. The Vulkan loader reads VulkanDriverName in the adapter's software key, or
+; VulkanDriverNameWow in an x86 process: the full path of the ICD's manifest.
 [VioGpu3d_DeviceSettings]
 HKR,, FlexResolution,              %REG_DWORD%, 1
+HKR,, UserModeDriverName,          %REG_MULTI_SZ%, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll
+HKR,, UserModeDriverNameWow,       %REG_MULTI_SZ%, %13%\viogpu3d_umd_x86.dll, %13%\viogpu3d_umd_x86.dll, %13%\viogpu3d_umd_x86.dll, %13%\viogpu3d_umd_x86.dll
+HKR,, VulkanDriverName,            %REG_MULTI_SZ%, %13%\vulkan_virtio.json
+HKR,, VulkanDriverNameWow,         %REG_MULTI_SZ%, %13%\vulkan_virtio_x86.json
 
 [VioGpu3d_PCI_MSIX]
 HKR, "Interrupt Management",, 0x00000010

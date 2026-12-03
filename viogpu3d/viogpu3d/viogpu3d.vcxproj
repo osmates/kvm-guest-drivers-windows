@@ -284,6 +284,19 @@
   <ItemGroup>
     <Inf Include="viogpu3d.inx" />
   </ItemGroup>
+  <!-- The user-mode drivers go in the package beside the .sys: dxgkrnl fails the adapter without them. They are built
+       from viogpu3d\umd and its submodules (umd\README.md) into umd\bin\<arch>, or Viogpu3dUserModeDir names them. -->
+  <PropertyGroup>
+    <Viogpu3dUserModeDir Condition="'$(Viogpu3dUserModeDir)'==''">$(MSBuildProjectDirectory)\..\umd\bin\$(TargetArch)\</Viogpu3dUserModeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Viogpu3dUserModeFile Include="viogpu3d_umd.dll;viogpu3d_umd_x86.dll;viogpu3d_vkd3d.dll;viogpu3d_vkd3d_x86.dll;viogpu3d_umd_notices.txt" />
+    <Viogpu3dUserModeFile Include="vulkan_virtio.dll;vulkan_virtio.json;vulkan_virtio_x86.dll;vulkan_virtio_x86.json" />
+    <PackOne_Files Include="@(Viogpu3dUserModeFile->'$(Viogpu3dUserModeDir)%(Identity)')" />
+  </ItemGroup>
+  <Target Name="Viogpu3dCheckUserMode" BeforeTargets="PackOneTarget">
+    <Error Condition="!Exists('$(Viogpu3dUserModeDir)%(Viogpu3dUserModeFile.Identity)')" Text="viogpu3d: no $(Viogpu3dUserModeDir)%(Viogpu3dUserModeFile.Identity); build the user-mode drivers first (viogpu3d\umd\README.md)" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(MSBuildProjectDirectory)\..\..\build\Driver.Common.targets" />
   <ImportGroup Label="ExtensionTargets">

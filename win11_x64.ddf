@@ -142,3 +142,12 @@
 .\viogpu3d\Install\Win11\amd64\viogpu3d.inf
 .\viogpu3d\Install\Win11\amd64\viogpu3d.pdb
 .\viogpu3d\Install\Win11\amd64\viogpu3d.sys
+.\viogpu3d\Install\Win11\amd64\viogpu3d_umd.dll
+.\viogpu3d\Install\Win11\amd64\viogpu3d_umd_x86.dll
+.\viogpu3d\Install\Win11\amd64\viogpu3d_vkd3d.dll
+.\viogpu3d\Install\Win11\amd64\viogpu3d_vkd3d_x86.dll
+.\viogpu3d\Install\Win11\amd64\viogpu3d_umd_notices.txt
+.\viogpu3d\Install\Win11\amd64\vulkan_virtio.dll
+.\viogpu3d\Install\Win11\amd64\vulkan_virtio.json
+.\viogpu3d\Install\Win11\amd64\vulkan_virtio_x86.dll
+.\viogpu3d\Install\Win11\amd64\vulkan_virtio_x86.json
