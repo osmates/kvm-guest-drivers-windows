@@ -1,0 +1,12 @@
+[submodule "viogpu3d/umd/dxvk"]
+	path = viogpu3d/umd/dxvk
+	url = https://github.com/osmates/dxvk.git
+	branch = upstream/umd
+[submodule "viogpu3d/umd/vkd3d-proton"]
+	path = viogpu3d/umd/vkd3d-proton
+	url = https://github.com/osmates/vkd3d-proton.git
+	branch = upstream/umd
+[submodule "viogpu3d/umd/mesa"]
+	path = viogpu3d/umd/mesa
+	url = https://github.com/osmates/mesa.git
+	branch = venus-windows
