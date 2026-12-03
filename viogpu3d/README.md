@@ -11,12 +11,13 @@ driver in `viogpu` does not change.
   no x86 build.
 - Run only in Windows 11 ARM64 guests on OSMates, a macOS host with Venus through virglrenderer on Mesa's KosmicKrisp.
   Not run on QEMU and not on x64 Windows.
-- What ran there, with the user-mode drivers of `umd/` (a separate change): the driver starts and dxgkrnl reports
+- What ran there, with the user-mode drivers of `umd/`: the driver starts and dxgkrnl reports
   the adapter as render and display, WDDM 2.0, GpuMmu; DWM composes the desktop on it; Direct3D 11 and 12 windows
   present; D3D9 apps get a HAL device through D3D9On12; a GPU timeout on a Venus ring node resets that node alone, not
   the adapter.
 - Without its user-mode driver dxgkrnl fails the adapter after a successful start (code 43): it needs
-  `UserModeDriverName` in the adapter's software key.
+  `UserModeDriverName` in the adapter's software key. The package carries the drivers of `umd/` (`umd/README.md`),
+  which are built from forks of DXVK, vkd3d-proton and Mesa for now, and only for the ARM64 package so far.
 
 ## Device
 
@@ -69,7 +70,8 @@ driver runs on it.
 
 ## Building
 
-As the other drivers: `buildAll.bat` in this directory, or `virtio-win.sln`.
+As the other drivers: `buildAll.bat` in this directory, or `virtio-win.sln`. The package step needs the user-mode
+drivers in `umd\bin\<arch>` first (`umd/README.md`), or `Viogpu3dUserModeDir` naming the folder they are in.
 
 ## Credits
 
