@@ -82,7 +82,7 @@ merge request 38731 as of 2026-11-30): the same tags, layouts and engine numbers
 - Allocation private data: `ALLOCATE_BLOB` of `HOST3D` memory, and `ALLOCATE_3D`. The resource id and, for a blob,
   its real size come back. A blob's size is rounded up to the device's blob alignment, 16 KiB on a Mac host. A blob
   the host refuses is logged with the process id, its context's name (the ICD names it after the process), the memory
-  id and the size.
+  id, the rounded size and the size the ICD asked.
 - Resource private data: `CREATE_RESOURCE`, and a `SUBMIT` command that the host runs before it makes the blob.
 - Submissions, on hardware queues and on legacy virtual contexts: `SUBMIT`, `FENCE` (waits for an `EXEC_BUF` fence),
   `TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` and `NOP`.

@@ -281,6 +281,8 @@ class VioGpu3dAllocation
     VioGpu3dAdapter *m_pAdapter;
     VIOGPU3D_ALLOCATION_KIND m_Kind;
     VIRTIO_WDDM_CREATE_ALLOCATION m_Info;
+    // A blob's size as the user-mode driver asked, before the blob alignment.
+    ULONGLONG m_BlobAsked;
     UINT m_ResId;
     BOOLEAN m_Created;
     // A create the host took without answering in time: the host may still make the resource.

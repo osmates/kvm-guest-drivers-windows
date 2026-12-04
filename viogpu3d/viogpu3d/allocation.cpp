@@ -149,6 +149,7 @@ VioGpu3dAllocation::VioGpu3dAllocation(VioGpu3dAdapter *adapter)
     m_pAdapter = adapter;
     m_Kind = VIOGPU3D_ALLOCATION_3D;
     RtlZeroMemory(&m_Info, sizeof(m_Info));
+    m_BlobAsked = 0;
     m_ResId = 0;
     m_Created = FALSE;
     m_CreateLate = FALSE;
@@ -266,6 +267,7 @@ NTSTATUS VioGpu3dAllocation::Init(_Inout_ DXGK_ALLOCATIONINFO *pInfo,
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
+                m_BlobAsked = pBlob->Size;
                 pBlob->Size = AlignUp(pBlob->Size, alignment);
                 m_Kind = VIOGPU3D_ALLOCATION_BLOB;
                 m_Width = pBlob->Info.Width;
@@ -508,7 +510,8 @@ NTSTATUS VioGpu3dAllocation::CreateOnHost(_In_ VioGpu3dDevice *pDevice)
     {
         NoteFailedCreate(reply);
         DbgPrint(TRACE_LEVEL_ERROR,
-                 ("%s blob %u of process %u (%s), context %u, memory %llu, %llu bytes, flags 0x%x, refused with %x\n",
+                 ("%s blob %u of process %u (%s), context %u, memory %llu, %llu bytes (%llu asked), flags 0x%x, "
+                  "refused with %x\n",
                   __FUNCTION__,
                   m_ResId,
                   HandleToULong(PsGetProcessId(pDevice->GetProcess())),
@@ -516,6 +519,7 @@ NTSTATUS VioGpu3dAllocation::CreateOnHost(_In_ VioGpu3dDevice *pDevice)
                   pDevice->GetCtxId(),
                   pBlob->Id,
                   pBlob->Size,
+                  m_BlobAsked,
                   flags,
                   reply));
         return STATUS_UNSUCCESSFUL;
