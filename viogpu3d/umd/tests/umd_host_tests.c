@@ -46,8 +46,7 @@ static VIRTIO_WDDM_ADAPTER_INFO venus_adapter(void)
     info.Luid = 0x0000000100000002ull;
     info.CapsetMask = VIRTIO_WDDM_CAPSET_MASK(VIRTIO_WDDM_CAPSET_ID_VIRGL2) |
                       VIRTIO_WDDM_CAPSET_MASK(VIRTIO_WDDM_CAPSET_ID_VENUS);
-    info.Supports3d = 1;
-    info.HasShmem = 1;
+    info.DrmContext = VIRTIO_WDDM_DRM_CONTEXT_NONE;
     return info;
 }
 
@@ -69,14 +68,6 @@ static void adapterAnswersAreCheckedInOrder(void)
 
     info.Tag = VIRTIO_WDDM_ESCAPE_CAPSET_TAG;
     CHECK(umd_adapter_info_check(&info, sizeof(info), NULL) == UMD_ADAPTER_NOT_VIOGPU3D);
-
-    info = venus_adapter();
-    info.Supports3d = 0;
-    CHECK(umd_adapter_info_check(&info, sizeof(info), NULL) == UMD_ADAPTER_NO_3D);
-
-    info = venus_adapter();
-    info.HasShmem = 0;
-    CHECK(umd_adapter_info_check(&info, sizeof(info), NULL) == UMD_ADAPTER_NO_HOST_VISIBLE);
 
     info = venus_adapter();
     info.CapsetMask = VIRTIO_WDDM_CAPSET_MASK(VIRTIO_WDDM_CAPSET_ID_VIRGL2);

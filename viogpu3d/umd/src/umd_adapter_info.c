@@ -20,14 +20,6 @@ enum umd_adapter_check umd_adapter_info_check(const void *data, size_t size, VIR
     {
         return UMD_ADAPTER_NOT_VIOGPU3D;
     }
-    if (!info.Supports3d)
-    {
-        return UMD_ADAPTER_NO_3D;
-    }
-    if (!info.HasShmem)
-    {
-        return UMD_ADAPTER_NO_HOST_VISIBLE;
-    }
     if ((info.CapsetMask & VIRTIO_WDDM_CAPSET_MASK(VIRTIO_WDDM_CAPSET_ID_VENUS)) == 0)
     {
         return UMD_ADAPTER_NO_VENUS;
@@ -49,10 +41,6 @@ const char *umd_adapter_check_text(enum umd_adapter_check check)
             return "the kernel driver's adapter info is too short";
         case UMD_ADAPTER_NOT_VIOGPU3D:
             return "the kernel driver is not viogpu3d";
-        case UMD_ADAPTER_NO_3D:
-            return "the GPU has no 3D (VIRTIO_GPU_F_VIRGL)";
-        case UMD_ADAPTER_NO_HOST_VISIBLE:
-            return "the GPU has no host-visible region";
         case UMD_ADAPTER_NO_VENUS:
             return "the GPU offers no Venus capability set";
     }

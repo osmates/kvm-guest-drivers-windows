@@ -34,13 +34,10 @@
 #include "viogpu_queue.h"
 #include "viogpu3d_uapi.h"
 
-// Engines. The Venus ICD of Mesa's Windows work opens one virtual context a ring on the ring nodes, or, built for
-// hardware queues, one on the Venus node.
 #define VIOGPU3D_NODE_COUNT         64
-#define VIOGPU3D_NODE_SYSTEM        0
-#define VIOGPU3D_NODE_VENUS         1
-#define VIOGPU3D_NODE_PAGING        2
-#define VIOGPU3D_NODE_FIRST_RING    3
+#define VIOGPU3D_NODE_SYSTEM        VIRTIO_WDDM_ENGINE_BLIT
+#define VIOGPU3D_NODE_PAGING        VIRTIO_WDDM_ENGINE_PAGING
+#define VIOGPU3D_NODE_VENUS         VIRTIO_WDDM_ENGINE_GRAPHICS
 #define VIOGPU3D_RING_COUNT         64
 
 // The one segment: system memory the device reaches through backing entries. Segment 0 is the implicit system memory
@@ -71,16 +68,20 @@
 class VioGpu3dAdapter;
 class VioGpu3dDevice;
 class VioGpu3dContext;
+class VioGpu3dHwQueue;
 class VioGpu3dAllocation;
 class VioGpuVidPN;
 
-// A DMA buffer the scheduler gave a node, done once every fenced command it sent has signalled.
+// A DMA buffer the scheduler gave a node, or a packet of a hardware queue, done once every fenced command it sent has
+// signalled.
 struct VIOGPU3D_DMA
 {
     LIST_ENTRY Link;
     VioGpu3dAdapter *Adapter;
     UINT Node;
     UINT FenceId;
+    VioGpu3dHwQueue *HwQueue;
+    UINT64 HwFenceId;
     // One for the submission itself, released once every command went out, and one for each fenced command.
     volatile LONG Outstanding;
     BOOLEAN Done;
@@ -95,6 +96,19 @@ struct VIOGPU3D_NODE_STATE
     UINT PreemptionFenceId;
     // LastCompleted at the last DxgkDdiQueryEngineStatus.
     UINT QueriedCompleted;
+    // Hardware queue packets: not done yet, done so far, and done at the last DxgkDdiQueryEngineStatus.
+    UINT HwOutstanding;
+    UINT HwCompleted;
+    UINT QueriedHwCompleted;
+};
+
+// A hardware queue packet the submit thread has not sent yet: its private data, the runtime's kernel copy.
+struct VIOGPU3D_HW_PACKET
+{
+    LIST_ENTRY Link;
+    VIOGPU3D_DMA *Dma;
+    UINT Size;
+    UCHAR Data[1];
 };
 
 #define VIOGPU3D_FENCE_WAITERS 4
@@ -342,6 +356,9 @@ class VioGpu3dDevice
     BOOLEAN m_KernelClient;
 };
 
+// The suspends a context keeps while its hardware queues still run.
+const UINT VIOGPU3D_SUSPEND_FENCES = 8;
+
 class VioGpu3dContext
 {
   public:
@@ -349,6 +366,8 @@ class VioGpu3dContext
 
     NTSTATUS SubmitVirtual(_In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit);
     NTSTATUS ExecBuffer(_Inout_ VIRTIO_WDDM_EXEC_BUFFER *pExec, UINT size);
+    // The commands of one submission's private data: a tag, then command headers, each followed by its body.
+    NTSTATUS SendCommands(_In_reads_bytes_(size) const UCHAR *p, UINT size, _In_ VIOGPU3D_DMA *pDma);
 
     VioGpu3dDevice *GetDevice() const
     {
@@ -370,8 +389,15 @@ class VioGpu3dContext
     // CDD's blts and fills come through Present, which needs a DMA buffer, also on a context with virtual addressing.
     BOOLEAN HasDmaBuffer() const
     {
-        return !m_Flags.VirtualAddressing || m_Flags.GdiContext || m_pDevice->IsKernelClient();
+        return !m_Flags.HwQueueSupported &&
+               (!m_Flags.VirtualAddressing || m_Flags.GdiContext || m_pDevice->IsKernelClient());
     }
+
+    // Under the adapter's node lock: the packets of its hardware queues not done yet, and the suspends that wait.
+    UINT HwOutstanding;
+    UINT64 SuspendFences[VIOGPU3D_SUSPEND_FENCES];
+    UINT SuspendCount;
+    HANDLE RuntimeHandle;
 
   private:
     NTSTATUS SendCommand(_In_ const VIRTIO_WDDM_COMMAND_HEADER *pHeader,
@@ -385,6 +411,27 @@ class VioGpu3dContext
     // What a GPU MMU would load for this context; the device reaches memory by resource, so nothing reads it.
     D3DGPU_PHYSICAL_ADDRESS m_RootPageTable;
     UINT m_RootPageTableEntries;
+};
+
+// A hardware queue of a context: its packets complete in order, each by its progress fence value.
+class VioGpu3dHwQueue
+{
+  public:
+    VioGpu3dHwQueue(VioGpu3dContext *pContext, HANDLE hRuntime, volatile UINT64 *pProgressFence)
+        : Context(pContext), RuntimeHandle(hRuntime), ProgressFence(pProgressFence), LastSubmitted(0), LastCompleted(0)
+    {
+        InitializeListHead(&Pending);
+        InitializeListHead(&Link);
+    }
+
+    VioGpu3dContext *Context;
+    HANDLE RuntimeHandle;
+    volatile UINT64 *ProgressFence;
+    // Under the adapter's node lock.
+    LIST_ENTRY Pending;
+    LIST_ENTRY Link;
+    UINT64 LastSubmitted;
+    UINT64 LastCompleted;
 };
 
 // The host-visible region: shared memory region 1, where the host maps blobs, at blob alignment.
@@ -521,6 +568,11 @@ class VioGpu3dAdapter final : IVioGpuPCI
     NTSTATUS ResetFromTimeout(VOID);
     NTSTATUS RestartFromTimeout(VOID);
 
+    NTSTATUS CreateHwQueue(_In_ VioGpu3dContext *pContext, _Inout_ DXGKARG_CREATEHWQUEUE *pCreate);
+    void DestroyHwQueue(_In_ VioGpu3dHwQueue *pQueue);
+    NTSTATUS SubmitCommandToHwQueue(_In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubmit);
+    NTSTATUS SuspendContext(_In_ CONST DXGKARG_SUSPENDCONTEXT *pSuspend);
+
     PDXGKRNL_INTERFACE GetDxgkInterface(void)
     {
         return &m_DxgkInterface;
@@ -581,6 +633,19 @@ class VioGpu3dAdapter final : IVioGpuPCI
     void ForgetDevice(VioGpu3dDevice *pDevice);
 
   private:
+    // With m_NodeLock held: what is done of a queue's packets, in order, and the suspends that waited for it.
+    void CompleteHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue);
+    void AbortHwQueuesLocked(UINT node);
+    void RemoveHwPacketsLocked(_In_ VioGpu3dHwQueue *pQueue);
+    void SuspendDoneLocked(_In_ VioGpu3dContext *pContext);
+    void ReportFenceSignaled(UINT node);
+    void ReportSuspend(HANDLE hContext, UINT64 fence);
+    static void SubmitThread(_In_ PVOID Context);
+    void SubmitThreadRoutine(void);
+    void StopSubmitThread(void);
+    VIOGPU3D_HW_PACKET *TakeHwPacket(void);
+    void PurgeHwPackets(_In_opt_ VioGpu3dHwQueue *pQueue, _Out_ PLIST_ENTRY pList, _Out_ BOOLEAN *pBusy);
+
     BOOLEAN CheckHardware();
     NTSTATUS HWInit(PCM_RESOURCE_LIST pResList);
     NTSTATUS HWClose(void);
@@ -649,6 +714,18 @@ class VioGpu3dAdapter final : IVioGpuPCI
 
     KSPIN_LOCK m_NodeLock;
     VIOGPU3D_NODE_STATE m_Nodes[VIOGPU3D_NODE_COUNT];
+    // Every hardware queue, under m_NodeLock.
+    LIST_ENTRY m_HwQueues;
+
+    // The submit thread sends hardware queue packets in the order the scheduler gave them.
+    KSPIN_LOCK m_SubmitLock;
+    LIST_ENTRY m_SubmitWork;
+    KEVENT m_SubmitEvent;
+    // The queue of the packet the submit thread sends now, and the event it sets once that is done.
+    VioGpu3dHwQueue *m_pSubmitBusy;
+    KEVENT m_SubmitPacketDone;
+    PETHREAD m_pSubmitThread;
+    BOOLEAN m_bStopSubmitThread;
     volatile LONG64 m_NextFence;
     LIST_ENTRY m_EscapeFences;
     UINT m_EscapeFenceCount;

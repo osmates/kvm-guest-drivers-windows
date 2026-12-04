@@ -46,8 +46,20 @@
 #define VIRTIO_WDDM_ALLOCATE_BLOB_TAG               4778121577295003990ull
 #define VIRTIO_WDDM_SUBMIT_COMMAND_VIRTUAL_TAG      6216178336949162838ull
 
-// The node of the Direct3D runtimes' contexts: node 0, the system's, is physical for CDD's blts.
-#define VIOGPU3D_NODE_RUNTIME                       1
+// Nodes are numbered by engine.
+#define VIRTIO_WDDM_ENGINE_BLIT                     0
+#define VIRTIO_WDDM_ENGINE_PAGING                   1
+#define VIRTIO_WDDM_ENGINE_GRAPHICS                 2
+#define VIRTIO_WDDM_ENGINE_VIDEO_DECODE             3
+#define VIRTIO_WDDM_ENGINE_VIDEO_ENCODE             4
+#define VIRTIO_WDDM_ENGINE_VIDEO_PROCESSING         5
+#define VIRTIO_WDDM_ENGINE_COPY                     6
+#define VIRTIO_WDDM_ENGINE_COMPUTE                  7
+#define VIRTIO_WDDM_ENGINE_OTHER_START              8
+#define VIRTIO_WDDM_ENGINE_OTHER_END                63
+
+// OSMates' own: the Direct3D runtimes' contexts stay off the hardware queue node.
+#define VIOGPU3D_NODE_RUNTIME                       VIRTIO_WDDM_ENGINE_OTHER_START
 
 // The largest private data of one submission: its tag, command headers and their bodies.
 #define VIRTIO_WDDM_MAX_SUBMIT_COMMAND_VIRTUAL_SIZE 8192
@@ -58,6 +70,8 @@
 #define VIRTIO_WDDM_CAPSET_ID_VENUS                 4
 #define VIRTIO_WDDM_CAPSET_ID_CROSS_DOMAIN          5
 #define VIRTIO_WDDM_CAPSET_ID_DRM                   6
+
+#define VIRTIO_WDDM_DRM_CONTEXT_NONE                0
 
 // Bit n says that capability set n is there.
 #define VIRTIO_WDDM_CAPSET_MASK(id)                 (1ull << (id))
@@ -127,8 +141,7 @@ typedef struct _VIRTIO_WDDM_ADAPTER_INFO
     UINT64 Tag;
     UINT64 Luid;
     UINT64 CapsetMask;
-    UINT8 Supports3d;
-    UINT8 HasShmem;
+    UINT32 DrmContext;
 } VIRTIO_WDDM_ADAPTER_INFO;
 
 // Allocation private data of a virgl 3D resource.
@@ -323,7 +336,7 @@ typedef struct _VIOGPU3D_FLIP_TRACE
 
 #pragma pack(pop)
 
-C_ASSERT(sizeof(VIRTIO_WDDM_ADAPTER_INFO) == 26);
+C_ASSERT(sizeof(VIRTIO_WDDM_ADAPTER_INFO) == 28);
 C_ASSERT(sizeof(VIRTIO_WDDM_ALLOCATE_3D) == 56);
 C_ASSERT(sizeof(VIRTIO_WDDM_ALLOCATE_BLOB) == 48);
 C_ASSERT(sizeof(VIRTIO_WDDM_CREATE_ALLOCATION_INFO) == 56);

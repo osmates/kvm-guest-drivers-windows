@@ -148,6 +148,37 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiDestroyProcess = VioGpu3dDestroyProcess;
     InitialData.DxgkDdiSetStablePowerState = VioGpu3dSetStablePowerState;
 
+    InitialData.DxgkDdiValidateUpdateAllocationProperty = VioGpu3dValidateUpdateAllocationProperty;
+    InitialData.DxgkDdiControlModeBehavior = VioGpu3dControlModeBehavior;
+    InitialData.DxgkDdiUpdateMonitorLinkInfo = VioGpu3dUpdateMonitorLinkInfo;
+
+    InitialData.DxgkDdiCreateHwContext = VioGpu3dCreateHwContext;
+    InitialData.DxgkDdiDestroyHwContext = VioGpu3dDestroyHwContext;
+    InitialData.DxgkDdiCreateHwQueue = VioGpu3dCreateHwQueue;
+    InitialData.DxgkDdiDestroyHwQueue = VioGpu3dDestroyHwQueue;
+    InitialData.DxgkDdiSubmitCommandToHwQueue = VioGpu3dSubmitCommandToHwQueue;
+    InitialData.DxgkDdiSwitchToHwContextList = VioGpu3dSwitchToHwContextList;
+    InitialData.DxgkDdiResetHwEngine = VioGpu3dResetHwEngine;
+    InitialData.DxgkDdiDisplayDetectControl = VioGpu3dDisplayDetectControl;
+    InitialData.DxgkDdiQueryConnectionChange = VioGpu3dQueryConnectionChange;
+    InitialData.DxgkDdiGetMultiPlaneOverlayCaps = VioGpu3dGetMultiPlaneOverlayCaps;
+    InitialData.DxgkDdiGetPostCompositionCaps = VioGpu3dGetPostCompositionCaps;
+
+    InitialData.DxgkDdiUpdateHwContextState = VioGpu3dUpdateHwContextState;
+    InitialData.DxgkDdiCreateProtectedSession = VioGpu3dCreateProtectedSession;
+    InitialData.DxgkDdiDestroyProtectedSession = VioGpu3dDestroyProtectedSession;
+
+    InitialData.DxgkDdiSetSchedulingLogBuffer = VioGpu3dSetSchedulingLogBuffer;
+    InitialData.DxgkDdiSetupPriorityBands = VioGpu3dSetupPriorityBands;
+    InitialData.DxgkDdiNotifyFocusPresent = VioGpu3dNotifyFocusPresent;
+    InitialData.DxgkDdiSetContextSchedulingProperties = VioGpu3dSetContextSchedulingProperties;
+    InitialData.DxgkDdiSuspendContext = VioGpu3dSuspendContext;
+    InitialData.DxgkDdiResumeContext = VioGpu3dResumeContext;
+    InitialData.DxgkDdiResumeHwEngine = VioGpu3dResumeHwEngine;
+
+    InitialData.DxgkDdiPresentToHwQueue = VioGpu3dPresentToHwQueue;
+    InitialData.DxgkDdiValidateSubmitCommand = VioGpu3dValidateSubmitCommand;
+
     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
     if (!NT_SUCCESS(Status))
     {
@@ -387,26 +418,38 @@ NTSTATUS APIENTRY VioGpu3dCloseAllocation(_In_ CONST HANDLE hDevice,
 NTSTATUS APIENTRY VioGpu3dCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
 {
     PAGED_CODE();
-    if (pCreateContext->NodeOrdinal >= VIOGPU3D_NODE_COUNT)
+    UINT node = pCreateContext->NodeOrdinal;
+    // The system and paging nodes run no hardware queue.
+    if (node >= VIOGPU3D_NODE_COUNT ||
+        (pCreateContext->Flags.HwQueueSupported && (node == VIOGPU3D_NODE_SYSTEM || node == VIOGPU3D_NODE_PAGING)))
     {
         return STATUS_INVALID_PARAMETER;
     }
     VioGpu3dContext *pContext = new (NonPagedPoolNx) VioGpu3dContext(reinterpret_cast<VioGpu3dDevice *>(hDevice),
-                                                                     pCreateContext->NodeOrdinal,
+                                                                     node,
                                                                      pCreateContext->Flags);
     if (pContext == NULL)
     {
         return STATUS_NO_MEMORY;
     }
+    pContext->RuntimeHandle = pCreateContext->hContext;
     pCreateContext->hContext = pContext;
     DXGK_CONTEXTINFO *pInfo = &pCreateContext->ContextInfo;
     RtlZeroMemory(pInfo, sizeof(*pInfo));
     DbgPrint(TRACE_LEVEL_INFORMATION,
              ("context: node %u, flags 0x%X, %s\n",
-              pCreateContext->NodeOrdinal,
+              node,
               pCreateContext->Flags.Value,
-              pContext->HasDmaBuffer() ? "with a DMA buffer for presents" : "no DMA buffer"));
-    if (pContext->HasDmaBuffer())
+              pCreateContext->Flags.HwQueueSupported ? "hardware queues"
+              : pContext->HasDmaBuffer()             ? "with a DMA buffer for presents"
+                                                     : "no DMA buffer"));
+    if (pCreateContext->Flags.HwQueueSupported)
+    {
+        pInfo->DmaBufferPrivateDataSize = VIRTIO_WDDM_MAX_SUBMIT_COMMAND_VIRTUAL_SIZE;
+        pInfo->Caps.NoPatchingRequired = 1;
+        pInfo->Caps.DriverManagesResidency = 1;
+    }
+    else if (pContext->HasDmaBuffer())
     {
         pInfo->DmaBufferSize = VIOGPU3D_DMA_BUFFER_SIZE;
         // The blts and fills of Present.
@@ -683,23 +726,32 @@ NTSTATUS APIENTRY VioGpu3dGetNodeMetadata(_In_ CONST HANDLE hAdapter,
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    const WCHAR *name;
     switch (NodeOrdinal)
     {
         case VIOGPU3D_NODE_SYSTEM:
             pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
-            name = L"VirtIO GPU";
+            RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, ARRAYSIZE(pGetNodeMetadata->FriendlyName), L"VirtIO GPU");
             break;
         case VIOGPU3D_NODE_PAGING:
             pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
-            name = L"VirtIO GPU paging";
+            RtlStringCchCopyW(pGetNodeMetadata->FriendlyName,
+                              ARRAYSIZE(pGetNodeMetadata->FriendlyName),
+                              L"VirtIO GPU paging");
+            break;
+        case VIOGPU3D_NODE_VENUS:
+            pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+            RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, ARRAYSIZE(pGetNodeMetadata->FriendlyName), L"Venus");
+            pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
+            pGetNodeMetadata->Flags.RingBufferFenceRelease = 1;
             break;
         default:
             pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_OTHER;
-            name = L"Venus";
+            RtlStringCchPrintfW(pGetNodeMetadata->FriendlyName,
+                                ARRAYSIZE(pGetNodeMetadata->FriendlyName),
+                                L"VirtIO GPU %u",
+                                NodeOrdinal);
             break;
     }
-    RtlStringCchCopyW(pGetNodeMetadata->FriendlyName, ARRAYSIZE(pGetNodeMetadata->FriendlyName), name);
     // Node 0 runs physical: on a virtual context CDD's blts get no allocation list.
     pGetNodeMetadata->GpuMmuSupported = NodeOrdinal != VIOGPU3D_NODE_SYSTEM;
     return STATUS_SUCCESS;
@@ -776,6 +828,217 @@ VOID APIENTRY VioGpu3dSetStablePowerState(_In_ CONST HANDLE hAdapter, _In_ CONST
     UNREFERENCED_PARAMETER(pArgs);
 }
 
+NTSTATUS APIENTRY VioGpu3dValidateUpdateAllocationProperty(_In_ CONST HANDLE hAdapter,
+                                                           _In_ CONST DXGKARG_VALIDATEUPDATEALLOCPROPERTY *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dControlModeBehavior(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CONTROLMODEBEHAVIOR *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    pArgs->Satisfied.Value = 0;
+    pArgs->NotSatisfied.Value = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dUpdateMonitorLinkInfo(_In_ CONST HANDLE hAdapter,
+                                                _Inout_ DXGKARG_UPDATEMONITORLINKINFO *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    RtlZeroMemory(&pArgs->MonitorLinkInfo, sizeof(pArgs->MonitorLinkInfo));
+    return STATUS_SUCCESS;
+}
+
+// Hardware contexts belong to hardware scheduling, which this driver does not offer.
+NTSTATUS APIENTRY VioGpu3dCreateHwContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATEHWCONTEXT *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dDestroyHwContext(_In_ CONST HANDLE hHwContext)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hHwContext);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dCreateHwQueue(_In_ CONST HANDLE hHwContext, _Inout_ DXGKARG_CREATEHWQUEUE *pCreateHwQueue)
+{
+    PAGED_CODE();
+    VioGpu3dContext *pContext = reinterpret_cast<VioGpu3dContext *>(hHwContext);
+    if (pContext == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return pContext->GetDevice()->GetAdapter()->CreateHwQueue(pContext, pCreateHwQueue);
+}
+
+NTSTATUS APIENTRY VioGpu3dDestroyHwQueue(_In_ CONST HANDLE hHwQueue)
+{
+    PAGED_CODE();
+    VioGpu3dHwQueue *pQueue = reinterpret_cast<VioGpu3dHwQueue *>(hHwQueue);
+    if (pQueue == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pQueue->Context->GetDevice()->GetAdapter()->DestroyHwQueue(pQueue);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dSwitchToHwContextList(_In_ CONST HANDLE hAdapter,
+                                                _In_ CONST DXGKARG_SWITCHTOHWCONTEXTLIST *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dResetHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETHWENGINE *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dDisplayDetectControl(_In_ CONST HANDLE hAdapter,
+                                               _In_ CONST DXGKARG_DISPLAYDETECTCONTROL *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dQueryConnectionChange(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_QUERYCONNECTIONCHANGE *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dGetMultiPlaneOverlayCaps(_In_ CONST HANDLE hAdapter,
+                                                   _Inout_ DXGKARG_GETMULTIPLANEOVERLAYCAPS *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dGetPostCompositionCaps(_In_ CONST HANDLE hAdapter,
+                                                 _Inout_ DXGKARG_GETPOSTCOMPOSITIONCAPS *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dUpdateHwContextState(_In_ CONST HANDLE hAdapter,
+                                               _In_ CONST DXGKARG_UPDATEHWCONTEXTSTATE *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dCreateProtectedSession(_In_ CONST HANDLE hAdapter,
+                                                 _Inout_ DXGKARG_CREATEPROTECTEDSESSION *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dDestroyProtectedSession(_In_ CONST HANDLE hAdapter, _In_ CONST HANDLE hProtectedSession)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(hProtectedSession);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dSetSchedulingLogBuffer(_In_ CONST HANDLE hAdapter,
+                                                 _In_ CONST DXGKARG_SETSCHEDULINGLOGBUFFER *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dSetupPriorityBands(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETUPPRIORITYBANDS *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dSetContextSchedulingProperties(_In_ CONST HANDLE hAdapter,
+                                                         _In_ CONST DXGKARG_SETCONTEXTSCHEDULINGPROPERTIES *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dSuspendContext(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUSPENDCONTEXT *pArgs)
+{
+    PAGED_CODE();
+    return Adapter(hAdapter)->SuspendContext(pArgs);
+}
+
+// A suspend is reported once the context has nothing running, so there is nothing to resume.
+NTSTATUS APIENTRY VioGpu3dResumeContext(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_RESUMECONTEXT *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY VioGpu3dResumeHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESUMEHWENGINE *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS APIENTRY VioGpu3dPresentToHwQueue(_In_ CONST HANDLE hHwQueue, _Inout_ DXGKARG_PRESENT *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hHwQueue);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+// The submit thread checks each command as it sends it.
+NTSTATUS APIENTRY VioGpu3dValidateSubmitCommand(_In_ CONST HANDLE hContext,
+                                                _Inout_ DXGKARG_VALIDATESUBMITCOMMAND *pArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_SUCCESS;
+}
+
 PAGED_CODE_SEG_END
 
 //
@@ -805,6 +1068,18 @@ NTSTATUS APIENTRY VioGpu3dSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST D
 NTSTATUS APIENTRY VioGpu3dPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
 {
     return Adapter(hAdapter)->PreemptCommand(pPreemptCommand);
+}
+
+NTSTATUS APIENTRY VioGpu3dSubmitCommandToHwQueue(_In_ CONST HANDLE hAdapter,
+                                                 _In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubmitCommandToHwQueue)
+{
+    return Adapter(hAdapter)->SubmitCommandToHwQueue(pSubmitCommandToHwQueue);
+}
+
+NTSTATUS APIENTRY VioGpu3dNotifyFocusPresent(_In_ CONST HANDLE hAdapter)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY VioGpu3dSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,

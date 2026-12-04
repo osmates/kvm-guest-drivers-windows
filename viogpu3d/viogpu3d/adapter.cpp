@@ -124,7 +124,18 @@ VioGpu3dAdapter::VioGpu3dAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
         m_Nodes[node].PreemptRequested = FALSE;
         m_Nodes[node].PreemptionFenceId = 0;
         m_Nodes[node].QueriedCompleted = 0;
+        m_Nodes[node].HwOutstanding = 0;
+        m_Nodes[node].HwCompleted = 0;
+        m_Nodes[node].QueriedHwCompleted = 0;
     }
+    InitializeListHead(&m_HwQueues);
+    KeInitializeSpinLock(&m_SubmitLock);
+    InitializeListHead(&m_SubmitWork);
+    KeInitializeEvent(&m_SubmitEvent, SynchronizationEvent, FALSE);
+    m_pSubmitBusy = NULL;
+    KeInitializeEvent(&m_SubmitPacketDone, NotificationEvent, TRUE);
+    m_pSubmitThread = NULL;
+    m_bStopSubmitThread = FALSE;
     InitializeListHead(&m_EscapeFences);
     m_EscapeFenceCount = 0;
     vidpn = new (NonPagedPoolNx) VioGpuVidPN(this);
@@ -535,9 +546,10 @@ NTSTATUS VioGpu3dAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *
                 RtlZeroMemory(info, sizeof(*info));
                 info->Tag = VIRTIO_WDDM_ADAPTER_INFO_TAG;
                 info->Luid = ((UINT64)(UINT32)m_AdapterLuid.HighPart << 32) | m_AdapterLuid.LowPart;
-                info->CapsetMask = m_CapsetMask;
-                info->Supports3d = virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_VIRGL) ? 1 : 0;
-                info->HasShmem = m_HasVenus ? 1 : 0;
+                // The ICD takes the Venus bit for blobs and the host-visible region as well.
+                info->CapsetMask = m_HasVenus ? m_CapsetMask
+                                              : m_CapsetMask & ~VIRTIO_WDDM_CAPSET_MASK(VIRTIO_WDDM_CAPSET_ID_VENUS);
+                info->DrmContext = VIRTIO_WDDM_DRM_CONTEXT_NONE;
                 return STATUS_SUCCESS;
             }
         case DXGKQAITYPE_DRIVERCAPS:
@@ -548,7 +560,7 @@ NTSTATUS VioGpu3dAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *
                 }
                 DXGK_DRIVERCAPS *pCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
                 RtlZeroMemory(pCaps, sizeof(DXGK_DRIVERCAPS));
-                pCaps->WDDMVersion = DXGKDDI_WDDMv2;
+                pCaps->WDDMVersion = DXGKDDI_WDDMv2_9;
                 pCaps->HighestAcceptableAddress.QuadPart = (ULONG64)-1;
                 pCaps->MaxAllocationListSlotId = 0x1000;
                 pCaps->ApertureSegmentCommitLimit = (SIZE_T)VIOGPU3D_APERTURE_SIZE;
@@ -557,6 +569,7 @@ NTSTATUS VioGpu3dAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *
                 pCaps->MemoryManagementCaps.SectionBackedPrimary = 1;
                 // The primary is a blob in the host; GDI's drawing reaches it through the present's blts.
                 pCaps->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
+                pCaps->MemoryManagementCaps.PagingNode = VIOGPU3D_NODE_PAGING;
                 pCaps->SchedulingCaps.MultiEngineAware = 1;
                 pCaps->SchedulingCaps.PreemptionAware = 1;
                 pCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -656,6 +669,44 @@ NTSTATUS VioGpu3dAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *
                     return STATUS_BUFFER_TOO_SMALL;
                 }
                 RtlZeroMemory(pQueryAdapterInfo->pOutputData, sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION));
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_WDDMDEVICECAPS:
+            {
+                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS))
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                DXGK_WDDMDEVICECAPS *pDeviceCaps = (DXGK_WDDMDEVICECAPS *)pQueryAdapterInfo->pOutputData;
+                RtlZeroMemory(pDeviceCaps, sizeof(*pDeviceCaps));
+                pDeviceCaps->WDDMVersion = DXGKDDI_WDDMv2_9;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_GPUVERSION:
+            {
+                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_GPUVERSION))
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                DXGK_GPUVERSION *pVersion = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
+                RtlZeroMemory(pVersion, sizeof(*pVersion));
+                RtlStringCchCopyW(pVersion->BiosVersion, ARRAYSIZE(pVersion->BiosVersion), L"virtio");
+                RtlStringCchCopyW(pVersion->GpuArchitecture, ARRAYSIZE(pVersion->GpuArchitecture), L"VirtIO GPU Venus");
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_NODEPERFDATA:
+        case DXGKQAITYPE_ADAPTERPERFDATA:
+        case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
+            {
+                SIZE_T size = pQueryAdapterInfo->Type == DXGKQAITYPE_NODEPERFDATA      ? sizeof(DXGK_NODE_PERFDATA)
+                              : pQueryAdapterInfo->Type == DXGKQAITYPE_ADAPTERPERFDATA ? sizeof(DXGK_ADAPTER_PERFDATA)
+                                                                                       : sizeof(DXGK_ADAPTER_PERFDATACAPS);
+                if (pQueryAdapterInfo->OutputDataSize < size)
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                // No clocks, power or temperature to report.
+                RtlZeroMemory(pQueryAdapterInfo->pOutputData, size);
                 return STATUS_SUCCESS;
             }
         default:
@@ -1004,6 +1055,22 @@ NTSTATUS VioGpu3dAdapter::HWInit(PCM_RESOURCE_LIST pResList)
     ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID *)(&m_pWorkThread), NULL);
     ZwClose(threadHandle);
 
+    threadHandle = 0;
+    m_bStopSubmitThread = FALSE;
+    status = PsCreateSystemThread(&threadHandle,
+                                  (ACCESS_MASK)0,
+                                  NULL,
+                                  (HANDLE)0,
+                                  NULL,
+                                  VioGpu3dAdapter::SubmitThread,
+                                  this);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID *)(&m_pSubmitThread), NULL);
+    ZwClose(threadHandle);
+
     QueryCapsets();
 
     // Venus needs blobs, contexts of a capability set, and the host-visible region where blobs are mapped.
@@ -1048,11 +1115,31 @@ void VioGpu3dAdapter::StopWorkThread(void)
     }
 }
 
+void VioGpu3dAdapter::StopSubmitThread(void)
+{
+    PAGED_CODE();
+
+    if (m_pSubmitThread != NULL)
+    {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = Int32x32To64(1000, -10000);
+        m_bStopSubmitThread = TRUE;
+        KeSetEvent(&m_SubmitEvent, IO_NO_INCREMENT, FALSE);
+        if (KeWaitForSingleObject(m_pSubmitThread, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
+        {
+            DbgPrint(TRACE_LEVEL_FATAL, ("---> Failed to exit the submit thread\n"));
+        }
+        ObDereferenceObject(m_pSubmitThread);
+        m_pSubmitThread = NULL;
+    }
+}
+
 NTSTATUS VioGpu3dAdapter::HWClose(void)
 {
     PAGED_CODE();
 
     SetHardwareInit(FALSE);
+    StopSubmitThread();
     StopWorkThread();
     frameSegment.Close();
     m_HostVisible.Close();
@@ -1109,6 +1196,46 @@ void VioGpu3dAdapter::ThreadWorkRoutine(void)
         else
         {
             RunPresents(TRUE);
+        }
+    }
+}
+
+void VioGpu3dAdapter::SubmitThread(_In_ PVOID Context)
+{
+    PAGED_CODE();
+
+    reinterpret_cast<VioGpu3dAdapter *>(Context)->SubmitThreadRoutine();
+}
+
+// Hardware queue packets in the order the scheduler gave them; one the scheduler gave up on is not sent.
+void VioGpu3dAdapter::SubmitThreadRoutine(void)
+{
+    PAGED_CODE();
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    for (;;)
+    {
+        KeWaitForSingleObject(&m_SubmitEvent, Executive, KernelMode, FALSE, NULL);
+        VIOGPU3D_HW_PACKET *pPacket;
+        while ((pPacket = TakeHwPacket()) != NULL)
+        {
+            VIOGPU3D_DMA *pDma = pPacket->Dma;
+            if (!pDma->Done && !m_bStopSubmitThread)
+            {
+                NTSTATUS status = pDma->HwQueue->Context->SendCommands(pPacket->Data, pPacket->Size, pDma);
+                if (!NT_SUCCESS(status))
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("%s queue %p packet %llu: %x\n", __FUNCTION__, pDma->HwQueue, pDma->HwFenceId, status));
+                }
+            }
+            EndDma(pDma);
+            delete[] (PUCHAR)pPacket;
+        }
+        if (m_bStopSubmitThread)
+        {
+            PsTerminateSystemThread(STATUS_SUCCESS);
+            break;
         }
     }
 }
@@ -1449,16 +1576,24 @@ NTSTATUS VioGpu3dAdapter::QueryEngineStatus(_Inout_ DXGKARG_QUERYENGINESTATUS *p
     KIRQL irql;
     KeAcquireSpinLock(&m_NodeLock, &irql);
     VIOGPU3D_NODE_STATE *pNode = &m_Nodes[node];
-    BOOLEAN responsive = IsListEmpty(&pNode->Pending) || pNode->LastCompleted != pNode->QueriedCompleted;
+    BOOLEAN responsive = (IsListEmpty(&pNode->Pending) && pNode->HwOutstanding == 0) ||
+                         pNode->LastCompleted != pNode->QueriedCompleted ||
+                         pNode->HwCompleted != pNode->QueriedHwCompleted;
     pNode->QueriedCompleted = pNode->LastCompleted;
+    pNode->QueriedHwCompleted = pNode->HwCompleted;
     UINT lastCompleted = pNode->LastCompleted;
     UINT lastSubmitted = pNode->LastSubmitted;
+    UINT hwOutstanding = pNode->HwOutstanding;
     KeReleaseSpinLock(&m_NodeLock, irql);
     pQueryEngineStatus->EngineStatus.Responsive = responsive ? 1 : 0;
     if (!responsive)
     {
         DbgPrint(TRACE_LEVEL_WARNING,
-                 ("node %u made no progress: fence %u completed, %u submitted\n", node, lastCompleted, lastSubmitted));
+                 ("node %u made no progress: fence %u completed, %u submitted, %u hardware queue packets running\n",
+                  node,
+                  lastCompleted,
+                  lastSubmitted,
+                  hwOutstanding));
     }
     return STATUS_SUCCESS;
 }
@@ -1496,6 +1631,8 @@ NTSTATUS VioGpu3dAdapter::ResetEngine(_Inout_ DXGKARG_RESETENGINE *pResetEngine)
     pNode->PreemptRequested = FALSE;
     pNode->QueriedCompleted = pNode->LastCompleted;
     pResetEngine->LastAbortedFenceId = pNode->LastCompleted;
+    AbortHwQueuesLocked(node);
+    pNode->QueriedHwCompleted = pNode->HwCompleted;
     KeReleaseSpinLock(&m_NodeLock, irql);
     while (!IsListEmpty(&dropped))
     {
@@ -1539,6 +1676,7 @@ NTSTATUS VioGpu3dAdapter::ResetFromTimeout(VOID)
         pNode->LastCompleted = 0;
         pNode->PreemptRequested = FALSE;
     }
+    AbortHwQueuesLocked(VIOGPU3D_NODE_COUNT);
     KeReleaseSpinLock(&m_NodeLock, irql);
     RunPresents(FALSE);
     // dxgkrnl may free the allocations once this returns, so no copy may still run.
@@ -1655,6 +1793,8 @@ VIOGPU3D_DMA *VioGpu3dAdapter::BeginDma(UINT node, UINT fenceId)
     pDma->Adapter = this;
     pDma->Node = node;
     pDma->FenceId = fenceId;
+    pDma->HwQueue = NULL;
+    pDma->HwFenceId = 0;
     pDma->Outstanding = 1;
     pDma->Done = FALSE;
     KIRQL irql;
@@ -1681,6 +1821,12 @@ void VioGpu3dAdapter::EndDma(VIOGPU3D_DMA *pDma)
         // A reset took it off its node already.
         KeReleaseSpinLock(&m_NodeLock, irql);
         delete pDma;
+        return;
+    }
+    if (pDma->HwQueue != NULL)
+    {
+        CompleteHwQueueLocked(pDma->HwQueue);
+        KeReleaseSpinLock(&m_NodeLock, irql);
         return;
     }
     UINT node = pDma->Node;
@@ -2037,4 +2183,313 @@ void VioGpu3dAdapter::ReleaseAllocation(DXGKARG_RELEASE_HANDLE release)
     releaseHandleData.ReleaseHandle = release;
     releaseHandleData.Type = DXGK_HANDLE_ALLOCATION;
     m_DxgkInterface.DxgkCbReleaseHandleData(releaseHandleData);
+}
+
+static void WriteProgressFence(volatile UINT64 *pFence, UINT64 value)
+{
+    InterlockedExchange64((volatile LONG64 *)pFence, (LONG64)value);
+}
+
+void VioGpu3dAdapter::ReportFenceSignaled(UINT node)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt;
+    RtlZeroMemory(&interrupt, sizeof(interrupt));
+    interrupt.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+    interrupt.MonitoredFenceSignaled.NodeOrdinal = node;
+    interrupt.MonitoredFenceSignaled.EngineOrdinal = 0;
+    NotifyInterrupt(&interrupt, TRUE);
+}
+
+void VioGpu3dAdapter::ReportSuspend(HANDLE hContext, UINT64 fence)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt;
+    RtlZeroMemory(&interrupt, sizeof(interrupt));
+    interrupt.InterruptType = DXGK_INTERRUPT_SUSPEND_CONTEXT_COMPLETED;
+    interrupt.SuspendContextCompleted.hContext = hContext;
+    interrupt.SuspendContextCompleted.ContextSuspendFence = fence;
+    NotifyInterrupt(&interrupt, TRUE);
+}
+
+void VioGpu3dAdapter::SuspendDoneLocked(_In_ VioGpu3dContext *pContext)
+{
+    for (UINT i = 0; i < pContext->SuspendCount; i++)
+    {
+        ReportSuspend(pContext->RuntimeHandle, pContext->SuspendFences[i]);
+    }
+    pContext->SuspendCount = 0;
+}
+
+void VioGpu3dAdapter::CompleteHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue)
+{
+    VioGpu3dContext *pContext = pQueue->Context;
+    UINT node = pContext->GetNode();
+    UINT done = 0;
+    UINT64 last = pQueue->LastCompleted;
+    while (!IsListEmpty(&pQueue->Pending))
+    {
+        VIOGPU3D_DMA *pDma = CONTAINING_RECORD(pQueue->Pending.Flink, VIOGPU3D_DMA, Link);
+        if (pDma->Outstanding != 0)
+        {
+            break;
+        }
+        RemoveEntryList(&pDma->Link);
+        last = max(last, pDma->HwFenceId);
+        done++;
+        delete pDma;
+    }
+    if (done != 0)
+    {
+        m_Nodes[node].HwOutstanding -= min(done, m_Nodes[node].HwOutstanding);
+        m_Nodes[node].HwCompleted += done;
+        pContext->HwOutstanding -= min(done, pContext->HwOutstanding);
+    }
+    if (last > pQueue->LastCompleted)
+    {
+        pQueue->LastCompleted = last;
+        WriteProgressFence(pQueue->ProgressFence, last);
+        ReportFenceSignaled(node);
+    }
+    if (pContext->HwOutstanding == 0)
+    {
+        SuspendDoneLocked(pContext);
+    }
+}
+
+// Pending packets leave the queue: one still owed by the host is freed by its last release.
+void VioGpu3dAdapter::RemoveHwPacketsLocked(_In_ VioGpu3dHwQueue *pQueue)
+{
+    VioGpu3dContext *pContext = pQueue->Context;
+    UINT node = pContext->GetNode();
+    UINT removed = 0;
+    while (!IsListEmpty(&pQueue->Pending))
+    {
+        VIOGPU3D_DMA *pDma = CONTAINING_RECORD(RemoveHeadList(&pQueue->Pending), VIOGPU3D_DMA, Link);
+        removed++;
+        if (pDma->Outstanding == 0)
+        {
+            delete pDma;
+        }
+        else
+        {
+            pDma->Done = TRUE;
+        }
+    }
+    m_Nodes[node].HwOutstanding -= min(removed, m_Nodes[node].HwOutstanding);
+    m_Nodes[node].HwCompleted += removed;
+    pContext->HwOutstanding -= min(removed, pContext->HwOutstanding);
+}
+
+// The queues of a node, or of every node with VIOGPU3D_NODE_COUNT, give up their packets; their progress fences
+// reach what was submitted, so that nothing waits on aborted work.
+void VioGpu3dAdapter::AbortHwQueuesLocked(UINT node)
+{
+    for (PLIST_ENTRY p = m_HwQueues.Flink; p != &m_HwQueues; p = p->Flink)
+    {
+        VioGpu3dHwQueue *pQueue = CONTAINING_RECORD(p, VioGpu3dHwQueue, Link);
+        UINT queueNode = pQueue->Context->GetNode();
+        if (node != VIOGPU3D_NODE_COUNT && queueNode != node)
+        {
+            continue;
+        }
+        RemoveHwPacketsLocked(pQueue);
+        if (pQueue->LastCompleted < pQueue->LastSubmitted)
+        {
+            pQueue->LastCompleted = pQueue->LastSubmitted;
+            WriteProgressFence(pQueue->ProgressFence, pQueue->LastCompleted);
+            ReportFenceSignaled(queueNode);
+        }
+        if (pQueue->Context->HwOutstanding == 0)
+        {
+            SuspendDoneLocked(pQueue->Context);
+        }
+    }
+}
+
+NTSTATUS VioGpu3dAdapter::CreateHwQueue(_In_ VioGpu3dContext *pContext, _Inout_ DXGKARG_CREATEHWQUEUE *pCreate)
+{
+    if (!pContext->GetFlags().HwQueueSupported || pCreate->HwQueueProgressFenceCPUVirtualAddress == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    VioGpu3dHwQueue *pQueue = new (NonPagedPoolNx) VioGpu3dHwQueue(pContext,
+                                                                   pCreate->hHwQueue,
+                                                                   (volatile UINT64 *)pCreate->HwQueueProgressFenceCPUVirtualAddress);
+    if (pQueue == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NodeLock, &irql);
+    InsertTailList(&m_HwQueues, &pQueue->Link);
+    KeReleaseSpinLock(&m_NodeLock, irql);
+    DbgPrint(TRACE_LEVEL_INFORMATION,
+             ("hardware queue %p of context %p on node %u\n", pQueue, pContext, pContext->GetNode()));
+    pCreate->hHwQueue = pQueue;
+    return STATUS_SUCCESS;
+}
+
+void VioGpu3dAdapter::PurgeHwPackets(_In_opt_ VioGpu3dHwQueue *pQueue, _Out_ PLIST_ENTRY pList, _Out_ BOOLEAN *pBusy)
+{
+    InitializeListHead(pList);
+    KIRQL irql;
+    KeAcquireSpinLock(&m_SubmitLock, &irql);
+    PLIST_ENTRY p = m_SubmitWork.Flink;
+    while (p != &m_SubmitWork)
+    {
+        VIOGPU3D_HW_PACKET *pPacket = CONTAINING_RECORD(p, VIOGPU3D_HW_PACKET, Link);
+        p = p->Flink;
+        if (pQueue == NULL || pPacket->Dma->HwQueue == pQueue)
+        {
+            RemoveEntryList(&pPacket->Link);
+            InsertTailList(pList, &pPacket->Link);
+        }
+    }
+    *pBusy = pQueue == NULL ? m_pSubmitBusy != NULL : m_pSubmitBusy == pQueue;
+    KeReleaseSpinLock(&m_SubmitLock, irql);
+}
+
+// At PASSIVE_LEVEL: the packet the submit thread sends now may name the queue, so the queue goes once it is done.
+void VioGpu3dAdapter::DestroyHwQueue(_In_ VioGpu3dHwQueue *pQueue)
+{
+    LIST_ENTRY purged;
+    InitializeListHead(&purged);
+    for (;;)
+    {
+        LIST_ENTRY found;
+        BOOLEAN busy;
+        PurgeHwPackets(pQueue, &found, &busy);
+        while (!IsListEmpty(&found))
+        {
+            InsertTailList(&purged, RemoveHeadList(&found));
+        }
+        if (!busy)
+        {
+            break;
+        }
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -100LL * 10000;
+        KeWaitForSingleObject(&m_SubmitPacketDone, Executive, KernelMode, FALSE, &timeout);
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NodeLock, &irql);
+    RemoveHwPacketsLocked(pQueue);
+    RemoveEntryList(&pQueue->Link);
+    if (pQueue->Context->HwOutstanding == 0)
+    {
+        SuspendDoneLocked(pQueue->Context);
+    }
+    KeReleaseSpinLock(&m_NodeLock, irql);
+    while (!IsListEmpty(&purged))
+    {
+        VIOGPU3D_HW_PACKET *pPacket = CONTAINING_RECORD(RemoveHeadList(&purged), VIOGPU3D_HW_PACKET, Link);
+        EndDma(pPacket->Dma);
+        delete[] (PUCHAR)pPacket;
+    }
+    DbgPrint(TRACE_LEVEL_INFORMATION,
+             ("hardware queue %p gone at fence %llu of %llu\n", pQueue, pQueue->LastCompleted, pQueue->LastSubmitted));
+    delete pQueue;
+}
+
+// At up to DISPATCH_LEVEL: the packet goes to the submit thread, which sends its commands at PASSIVE_LEVEL.
+NTSTATUS VioGpu3dAdapter::SubmitCommandToHwQueue(_In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubmit)
+{
+    VioGpu3dHwQueue *pQueue = reinterpret_cast<VioGpu3dHwQueue *>(pSubmit->hHwQueue);
+    UINT size = pSubmit->DmaBufferPrivateDataSize;
+    if (pQueue == NULL || size > VIRTIO_WDDM_MAX_SUBMIT_COMMAND_VIRTUAL_SIZE ||
+        (size != 0 && pSubmit->pDmaBufferPrivateData == NULL))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pSubmit->HwQueueProgressFenceCpuVa != NULL && pSubmit->HwQueueProgressFenceCpuVa != pQueue->ProgressFence)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("%s queue %p: fence at %p, created with %p\n",
+                  __FUNCTION__,
+                  pQueue,
+                  pSubmit->HwQueueProgressFenceCpuVa,
+                  pQueue->ProgressFence));
+        return STATUS_INVALID_PARAMETER;
+    }
+    SIZE_T bytes = FIELD_OFFSET(VIOGPU3D_HW_PACKET, Data) + max(size, 1u);
+    VIOGPU3D_HW_PACKET *pPacket = reinterpret_cast<VIOGPU3D_HW_PACKET *>(new (NonPagedPoolNx) UCHAR[bytes]);
+    VIOGPU3D_DMA *pDma = new (NonPagedPoolNx) VIOGPU3D_DMA;
+    if (pPacket == NULL || pDma == NULL)
+    {
+        delete[] (PUCHAR)pPacket;
+        delete pDma;
+        return STATUS_NO_MEMORY;
+    }
+    VioGpu3dContext *pContext = pQueue->Context;
+    UINT node = pContext->GetNode();
+    pDma->Adapter = this;
+    pDma->Node = node;
+    pDma->FenceId = 0;
+    pDma->HwQueue = pQueue;
+    pDma->HwFenceId = pSubmit->HwQueueProgressFenceId;
+    pDma->Outstanding = 1;
+    pDma->Done = FALSE;
+    pPacket->Dma = pDma;
+    pPacket->Size = size;
+    if (size != 0)
+    {
+        RtlCopyMemory(pPacket->Data, pSubmit->pDmaBufferPrivateData, size);
+    }
+
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NodeLock, &irql);
+    InsertTailList(&pQueue->Pending, &pDma->Link);
+    pQueue->LastSubmitted = max(pQueue->LastSubmitted, pDma->HwFenceId);
+    m_Nodes[node].HwOutstanding++;
+    pContext->HwOutstanding++;
+    KeReleaseSpinLock(&m_NodeLock, irql);
+
+    KeAcquireSpinLock(&m_SubmitLock, &irql);
+    InsertTailList(&m_SubmitWork, &pPacket->Link);
+    KeReleaseSpinLock(&m_SubmitLock, irql);
+    KeSetEvent(&m_SubmitEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+// Ends the submit thread's last packet and takes the next one.
+VIOGPU3D_HW_PACKET *VioGpu3dAdapter::TakeHwPacket(void)
+{
+    VIOGPU3D_HW_PACKET *pPacket = NULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_SubmitLock, &irql);
+    m_pSubmitBusy = NULL;
+    KeSetEvent(&m_SubmitPacketDone, IO_NO_INCREMENT, FALSE);
+    if (!IsListEmpty(&m_SubmitWork))
+    {
+        pPacket = CONTAINING_RECORD(RemoveHeadList(&m_SubmitWork), VIOGPU3D_HW_PACKET, Link);
+        m_pSubmitBusy = pPacket->Dma->HwQueue;
+        KeClearEvent(&m_SubmitPacketDone);
+    }
+    KeReleaseSpinLock(&m_SubmitLock, irql);
+    return pPacket;
+}
+
+// A suspend completes once the context's hardware queues have nothing running; until then it waits.
+NTSTATUS VioGpu3dAdapter::SuspendContext(_In_ CONST DXGKARG_SUSPENDCONTEXT *pSuspend)
+{
+    VioGpu3dContext *pContext = reinterpret_cast<VioGpu3dContext *>(pSuspend->hContext);
+    if (pContext == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NodeLock, &irql);
+    if (pContext->HwOutstanding == 0)
+    {
+        ReportSuspend(pContext->RuntimeHandle, pSuspend->contextSuspendFence);
+        KeReleaseSpinLock(&m_NodeLock, irql);
+        return STATUS_SUCCESS;
+    }
+    // Fences rise, so the last one stands for any a full list leaves out.
+    if (pContext->SuspendCount < VIOGPU3D_SUSPEND_FENCES)
+    {
+        pContext->SuspendCount++;
+    }
+    pContext->SuspendFences[pContext->SuspendCount - 1] = pSuspend->contextSuspendFence;
+    KeReleaseSpinLock(&m_NodeLock, irql);
+    return STATUS_PENDING;
 }

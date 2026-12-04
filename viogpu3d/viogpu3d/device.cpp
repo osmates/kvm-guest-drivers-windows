@@ -111,6 +111,10 @@ VioGpu3dContext::VioGpu3dContext(VioGpu3dDevice *device, UINT node, DXGK_CREATEC
     m_Flags = flags;
     RtlZeroMemory(&m_RootPageTable, sizeof(m_RootPageTable));
     m_RootPageTableEntries = 0;
+    HwOutstanding = 0;
+    RtlZeroMemory(SuspendFences, sizeof(SuspendFences));
+    SuspendCount = 0;
+    RuntimeHandle = NULL;
 }
 
 // One command to the device's context. A fenced one holds pDma until the device signals it.
@@ -266,28 +270,7 @@ NTSTATUS VioGpu3dContext::SubmitVirtual(_In_ const DXGKARG_SUBMITCOMMANDVIRTUAL 
     {
         size = min(size, pSubmit->DmaBufferUmdPrivateDataSize);
     }
-    NTSTATUS status = STATUS_SUCCESS;
-    if (p != NULL && size >= sizeof(VIRTIO_WDDM_SUBMIT_COMMAND) &&
-        ((const VIRTIO_WDDM_SUBMIT_COMMAND *)p)->Tag == VIRTIO_WDDM_SUBMIT_COMMAND_VIRTUAL_TAG)
-    {
-        UINT offset = sizeof(VIRTIO_WDDM_SUBMIT_COMMAND);
-        while (offset + sizeof(VIRTIO_WDDM_COMMAND_HEADER) <= size)
-        {
-            const VIRTIO_WDDM_COMMAND_HEADER *pHeader = (const VIRTIO_WDDM_COMMAND_HEADER *)(p + offset);
-            offset += sizeof(VIRTIO_WDDM_COMMAND_HEADER);
-            if (pHeader->Size > size - offset)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            status = SendCommand(pHeader, p + offset, pDma, NULL);
-            if (!NT_SUCCESS(status))
-            {
-                break;
-            }
-            offset += pHeader->Size;
-        }
-    }
+    NTSTATUS status = SendCommands(p, size, pDma);
     if (!NT_SUCCESS(status))
     {
         // The rest of a bad buffer is dropped; the buffer still completes, so that the context goes on.
@@ -295,6 +278,34 @@ NTSTATUS VioGpu3dContext::SubmitVirtual(_In_ const DXGKARG_SUBMITCOMMANDVIRTUAL 
                  ("%s submission %u on node %u: %x\n", __FUNCTION__, pSubmit->SubmissionFenceId, m_Node, status));
     }
     pAdapter->EndDma(pDma);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS VioGpu3dContext::SendCommands(_In_reads_bytes_(size) const UCHAR *p, UINT size, _In_ VIOGPU3D_DMA *pDma)
+{
+    PAGED_CODE();
+
+    if (p == NULL || size < sizeof(VIRTIO_WDDM_SUBMIT_COMMAND) ||
+        ((const VIRTIO_WDDM_SUBMIT_COMMAND *)p)->Tag != VIRTIO_WDDM_SUBMIT_COMMAND_VIRTUAL_TAG)
+    {
+        return STATUS_SUCCESS;
+    }
+    UINT offset = sizeof(VIRTIO_WDDM_SUBMIT_COMMAND);
+    while (offset + sizeof(VIRTIO_WDDM_COMMAND_HEADER) <= size)
+    {
+        const VIRTIO_WDDM_COMMAND_HEADER *pHeader = (const VIRTIO_WDDM_COMMAND_HEADER *)(p + offset);
+        offset += sizeof(VIRTIO_WDDM_COMMAND_HEADER);
+        if (pHeader->Size > size - offset)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        NTSTATUS status = SendCommand(pHeader, p + offset, pDma, NULL);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+        offset += pHeader->Size;
+    }
     return STATUS_SUCCESS;
 }
 
