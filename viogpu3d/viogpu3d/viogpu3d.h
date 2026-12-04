@@ -62,6 +62,8 @@
 #define VIOGPU3D_MAX_DISPLAY_PIXELS (16u * 1024 * 1024)
 #define VIOGPU3D_MAX_DISPLAY_SIDE   8184
 #define VIOGPU3D_REFRESH_HZ         60
+// About ten seconds of vsyncs between two lines of their timing.
+#define VIOGPU3D_VSYNC_REPORT_TICKS 600
 
 #define VIOGPU3D_TAG                '3dGV'
 

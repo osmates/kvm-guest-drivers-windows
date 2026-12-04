@@ -127,6 +127,8 @@ class VioGpuVidPN
 
     void Flip();
     static void FlipThread(void *ctx);
+    void VsyncLoop();
+    static EXT_CALLBACK VsyncTimerCallback;
     void StopFlipThread();
     void ShowAllocation(UINT scanout, VioGpu3dAllocation *pAllocation);
 

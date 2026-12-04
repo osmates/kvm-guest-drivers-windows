@@ -2403,17 +2403,94 @@ void VioGpuVidPN::FlipThread(void *ctx)
 {
     PAGED_CODE();
 
-    VioGpuVidPN *vidpn = reinterpret_cast<VioGpuVidPN *>(ctx);
-    LARGE_INTEGER interval;
-    interval.QuadPart = -166666LL;
-    while (true)
+    reinterpret_cast<VioGpuVidPN *>(ctx)->VsyncLoop();
+}
+
+// Vsyncs at the refresh the modes report, each due at a fixed time from the first, so that a late wake does not move
+// the ones after it. A wake late by a whole period or more drops the vsyncs it missed rather than running them back to
+// back.
+void VioGpuVidPN::VsyncLoop()
+{
+    PAGED_CODE();
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    KEVENT tick;
+    KeInitializeEvent(&tick, SynchronizationEvent, FALSE);
+    PEX_TIMER timer = ExAllocateTimer(VsyncTimerCallback, &tick, EX_TIMER_HIGH_RESOLUTION);
+    if (timer == NULL)
     {
-        KeDelayExecutionThread(KernelMode, false, &interval);
-        if (vidpn->m_shouldFlipStop)
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s no high resolution timer: vsync waits on the system clock\n", __FUNCTION__));
+    }
+    const ULONGLONG units = 10000000ull;
+    const ULONGLONG period = units / VIOGPU3D_REFRESH_HZ;
+    ULONG64 qpc;
+    const ULONGLONG start = KeQueryInterruptTimePrecise(&qpc);
+    ULONGLONG index = 0;
+    ULONGLONG lastWake = start;
+    ULONGLONG sum = 0, longest = 0;
+    UINT ticks = 0, late = 0, dropped = 0;
+    while (!m_shouldFlipStop)
+    {
+        index++;
+        ULONGLONG due = start + index * units / VIOGPU3D_REFRESH_HZ;
+        ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+        if (now >= due + period)
         {
-            return;
+            ULONGLONG next = (now - start) * VIOGPU3D_REFRESH_HZ / units + 1;
+            dropped += (UINT)(next - index);
+            index = next;
+            due = start + index * units / VIOGPU3D_REFRESH_HZ;
         }
-        vidpn->Flip();
+        if (due > now)
+        {
+            if (timer != NULL)
+            {
+                LARGE_INTEGER timeout;
+                timeout.QuadPart = -(LONGLONG)(2 * period);
+                ExSetTimer(timer, -(LONGLONG)(due - now), 0, NULL);
+                KeWaitForSingleObject(&tick, Executive, KernelMode, FALSE, &timeout);
+            }
+            else
+            {
+                LARGE_INTEGER delay;
+                delay.QuadPart = -(LONGLONG)(due - now);
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+        if (m_shouldFlipStop)
+        {
+            break;
+        }
+        now = KeQueryInterruptTimePrecise(&qpc);
+        ULONGLONG interval = now - lastWake;
+        lastWake = now;
+        sum += interval;
+        longest = max(longest, interval);
+        if (interval * 2 > period * 3)
+        {
+            late++;
+        }
+        Flip();
+        if (++ticks == VIOGPU3D_VSYNC_REPORT_TICKS)
+        {
+            DbgPrint(TRACE_LEVEL_WARNING,
+                     ("vsync: %u ticks at %u Hz, mean %llu.%02llu ms, longest %llu.%02llu ms, %u over 1.5 periods, "
+                      "%u dropped\n",
+                      ticks,
+                      VIOGPU3D_REFRESH_HZ,
+                      sum / ticks / 10000,
+                      sum / ticks % 10000 / 100,
+                      longest / 10000,
+                      longest % 10000 / 100,
+                      late,
+                      dropped));
+            ticks = late = dropped = 0;
+            sum = longest = 0;
+        }
+    }
+    if (timer != NULL)
+    {
+        ExDeleteTimer(timer, TRUE, TRUE, NULL);
     }
 }
 
@@ -2424,6 +2501,12 @@ PAGED_CODE_SEG_END
 //
 #pragma code_seg(push)
 #pragma code_seg()
+
+void VioGpuVidPN::VsyncTimerCallback(PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    KeSetEvent(reinterpret_cast<PKEVENT>(Context), IO_NO_INCREMENT, FALSE);
+}
 
 NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
