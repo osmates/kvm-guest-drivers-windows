@@ -507,7 +507,17 @@ NTSTATUS VioGpu3dAllocation::CreateOnHost(_In_ VioGpu3dDevice *pDevice)
     if (reply != VIRTIO_GPU_RESP_OK_NODATA)
     {
         NoteFailedCreate(reply);
-        DbgPrint(TRACE_LEVEL_ERROR, ("%s blob %u refused with %x\n", __FUNCTION__, m_ResId, reply));
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("%s blob %u of process %u (%s), context %u, memory %llu, %llu bytes, flags 0x%x, refused with %x\n",
+                  __FUNCTION__,
+                  m_ResId,
+                  HandleToULong(PsGetProcessId(pDevice->GetProcess())),
+                  pDevice->GetName(),
+                  pDevice->GetCtxId(),
+                  pBlob->Id,
+                  pBlob->Size,
+                  flags,
+                  reply));
         return STATUS_UNSUCCESSFUL;
     }
     m_Created = TRUE;

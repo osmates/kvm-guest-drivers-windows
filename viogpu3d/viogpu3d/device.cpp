@@ -41,6 +41,7 @@ VioGpu3dDevice::VioGpu3dDevice(VioGpu3dAdapter *adapter)
 
     m_pAdapter = adapter;
     m_Process = PsGetCurrentProcess();
+    RtlZeroMemory(m_Name, sizeof(m_Name));
     m_CtxId = 0;
     m_CapsetId = 0;
     m_NumRings = 0;
@@ -96,6 +97,7 @@ NTSTATUS VioGpu3dDevice::InitContext(_In_ const VIRTIO_WDDM_CONTEXT_INIT *pInit)
         return STATUS_UNSUCCESSFUL;
     }
     m_CtxId = ctxId;
+    RtlCopyMemory(m_Name, pInit->DebugName, nameLength);
     m_CapsetId = pInit->CapsetId;
     m_NumRings = (pInit->NumRings == 0 || pInit->NumRings > VIOGPU3D_RING_COUNT) ? VIOGPU3D_RING_COUNT
                                                                                  : pInit->NumRings;

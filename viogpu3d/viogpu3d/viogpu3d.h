@@ -348,10 +348,16 @@ class VioGpu3dDevice
     {
         return m_pAdapter;
     }
+    // The name the user-mode driver gave its context, the process's file name for Venus.
+    const CHAR *GetName() const
+    {
+        return m_Name;
+    }
 
   private:
     VioGpu3dAdapter *m_pAdapter;
     PEPROCESS m_Process;
+    CHAR m_Name[65];
     UINT m_CtxId;
     UINT m_CapsetId;
     UINT m_NumRings;
