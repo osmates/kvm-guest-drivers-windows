@@ -671,6 +671,16 @@ NTSTATUS VioGpu3dAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *
                 RtlZeroMemory(pQueryAdapterInfo->pOutputData, sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION));
                 return STATUS_SUCCESS;
             }
+        case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:
+            {
+                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_COLORIMETRY))
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                // No overrides: success with the output zeroed, as the query documents.
+                RtlZeroMemory(pQueryAdapterInfo->pOutputData, sizeof(DXGK_COLORIMETRY));
+                return STATUS_SUCCESS;
+            }
         case DXGKQAITYPE_WDDMDEVICECAPS:
             {
                 if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS))
