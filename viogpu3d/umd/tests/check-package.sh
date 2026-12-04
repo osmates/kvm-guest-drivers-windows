@@ -4,14 +4,15 @@
 #
 #   MESA_SRC=<Mesa tree> MINGW_DIR=<llvm-mingw> sh viogpu3d/umd/tests/check-package.sh <package folder>
 #
-# The folder is Install/<OS>/ARM64 as Tools/build-macos.sh packs it, with the stamped viogpu3d.inf. Checks:
+# The folder is Install/<OS>/ARM64, or Install/<OS>/amd64 with PACKAGE_ARCH=x64, as Tools/build-macos.sh packs it,
+# with the stamped viogpu3d.inf. Checks:
 # - the INF lists every file of the package and the package has every file the INF lists;
 # - the INF copies the Direct3D, vkd3d-proton and Vulkan drivers, their manifests and the notices into the driver
 #   store (DIRID 13);
 # - UserModeDriverName names the ARM64X driver and UserModeDriverNameWow the x86 driver there, by full path (%13%),
 #   each in its four slots; VulkanDriverName and VulkanDriverNameWow name the two manifests there, whose library_path
 #   is the DLL beside them;
-# - viogpu3d_umd.dll, viogpu3d_vkd3d.dll and vulkan_virtio.dll are ARM64X, with a native and an ARM64EC view;
+# - viogpu3d_umd.dll, viogpu3d_vkd3d.dll and vulkan_virtio.dll are ARM64X, with a native and an ARM64EC view, or x64;
 #   viogpu3d_umd_x86.dll, viogpu3d_vkd3d_x86.dll and vulkan_virtio_x86.dll are x86;
 # - each view of each Direct3D driver exports OpenAdapter10_2 and OpenAdapter12 only, by those names (undecorated on
 #   x86, where the functions are stdcall), each view of each vkd3d-proton DLL the vkd3d.h API of the vkd3d-proton
@@ -42,6 +43,12 @@ VKD3D=viogpu3d_vkd3d.dll
 VKD3D_X86=viogpu3d_vkd3d_x86.dll
 NOTICES=viogpu3d_umd_notices.txt
 UMD_SRC=$(cd "$(dirname "$0")/.." && pwd)
+NATIVE=arm64x
+MINGW_TRIPLE=aarch64-w64-mingw32
+if [ "${PACKAGE_ARCH:-ARM64}" = x64 ]; then
+    NATIVE=x64
+    MINGW_TRIPLE=x86_64-w64-mingw32
+fi
 
 llvm_tool() {
     name=$1
@@ -186,7 +193,7 @@ else
         "$UMD_SRC"/dxvk/subprojects/*/LICENSE "$UMD_SRC/vkd3d-proton/LICENSE" "$UMD_SRC/vkd3d-proton/COPYING" \
         "$UMD_SRC/vkd3d-proton/subprojects/dxil-spirv/LICENSE.MIT" \
         "$UMD_SRC/vkd3d-proton/subprojects/dxil-spirv/subprojects/dxbc-spirv/LICENSE" "$MINGW_DIR/LICENSE.TXT" \
-        "$MINGW_DIR"/aarch64-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt \
+        "$MINGW_DIR"/$MINGW_TRIPLE/share/mingw32/COPYING.MinGW-w64-runtime.txt \
         "$MINGW_DIR"/i686-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt <<'EOF'
 import os
 import re
@@ -281,7 +288,7 @@ without() {
     fi
 }
 
-# check_dll <file> <arm64x|i386> <also> <export>...: machine, exports and imports of every view. <also> is a regex of
+# check_dll <file> <arm64x|x64|i386> <also> <export>...: machine, exports and imports of every view. <also> is a regex of
 # DLLs it may import beyond the system's, or empty.
 check_dll() {
     dll=$1 machine=$2 also=$3
@@ -299,6 +306,9 @@ check_dll() {
         else
             fail "$dll is $format, not ARM64X with an ARM64EC view"
         fi
+    elif [ "$machine" = x64 ]; then
+        want="native"
+        [ "$format" = coff-x86-64 ] && pass "$dll is x64" || fail "$dll is $format, not coff-x86-64"
     else
         want="native"
         [ "$format" = coff-i386 ] && pass "$dll is x86" || fail "$dll is $format, not coff-i386"
@@ -321,13 +331,13 @@ check_dll() {
     done
 }
 
-check_dll $UMD arm64x "" OpenAdapter10_2 OpenAdapter12
+check_dll $UMD $NATIVE "" OpenAdapter10_2 OpenAdapter12
 check_dll $UMD_X86 i386 "" OpenAdapter10_2 OpenAdapter12
 vkd3d_exports=$(tr -d '\r' <"$UMD_SRC/vkd3d-proton/libs/vkd3d-proton/vkd3d-proton.def" |
     awk '$1 == "EXPORTS" { e = 1; next } e && NF { print $1 }')
-check_dll $VKD3D arm64x "" $vkd3d_exports
+check_dll $VKD3D $NATIVE "" $vkd3d_exports
 check_dll $VKD3D_X86 i386 "" $vkd3d_exports
-check_dll $ICD arm64x "" vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion
+check_dll $ICD $NATIVE "" vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion
 check_dll $ICD_X86 i386 "" vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion
 
 # DXVK's GDI interop, keyed mutexes and NT handle sharing are built out of the Direct3D drivers, and vkd3d-proton's

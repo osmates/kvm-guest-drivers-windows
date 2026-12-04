@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Builds kernel-mode drivers of this repository for Windows ARM64 on macOS. See usage below.
+# Builds kernel-mode drivers of this repository for Windows ARM64 and x64 on macOS. See usage below.
 
 if [ -z "${BASH_VERSION:-}" ] || shopt -qo posix 2>/dev/null; then
     # sh is bash in POSIX mode here, which has no process substitution.
@@ -40,7 +40,8 @@ VKD3D_OPTIONS=(-Denable_library=true -Denable_d3dkmt=false)
 VKD3D_TARGET=libs/vkd3d-proton/vkd3d-proton.dll
 
 KIT_VERSION="10.0.28000.2526"
-KIT_PACKAGES="microsoft.windows.wdk.arm64 microsoft.windows.sdk.cpp microsoft.windows.sdk.cpp.arm64"
+KIT_PACKAGES="microsoft.windows.wdk.arm64 microsoft.windows.sdk.cpp microsoft.windows.sdk.cpp.arm64
+    microsoft.windows.wdk.x64 microsoft.windows.sdk.cpp.x64"
 SDK_LICENSE_URL="https://aka.ms/WinSDKLicenseURL"
 MINGW_VERSION=20260922
 # The digest GitHub lists for the release's macOS asset.
@@ -52,22 +53,24 @@ usage() {
     cat <<EOF
 Usage:
   Tools/build-macos.sh fetch
-  Tools/build-macos.sh [--config "Win11 Release"|"Win10 Release"] [--test-sign] [--venus-icd DIR]
+  Tools/build-macos.sh [--config "Win11 Release"|"Win10 Release"] [--arch ARM64|x64] [--test-sign]
+                       [--venus-icd DIR]
                        [--venus-icd-arm64ec DIR] [--venus-icd-x86 DIR] [--d3d-umd]
                        [project.vcxproj ...]
 
-fetch downloads the WDK and Windows SDK NuGet packages for ARM64 (${KIT_VERSION}) from
+fetch downloads the WDK and Windows SDK NuGet packages for ARM64 and x64 (${KIT_VERSION}) from
 nuget.org into WDK_DIR, checks each against the SHA-512 in nuget.org's catalog and unpacks it.
 Their license terms apply: LICENSE.txt in the WDK package, and the SDK's license, which fetch
 saves to WDK_DIR/licenses. fetch also downloads llvm-mingw ${MINGW_VERSION} for macOS from
 github.com/mstorsjo/llvm-mingw's releases, checks it against the SHA-256 pinned here and unpacks it
 into MINGW_DIR, for --d3d-umd.
 
-A build reads each project's vcxproj for the configuration on ARM64: sources, defines, include
+A build reads each project's vcxproj for the configuration on ARM64, or on x64 with --arch x64:
+sources, defines, include
 folders, libraries and INX. It first builds the static libraries the project links
 (VirtIO/VirtioLib.vcxproj for viogpudo), then compiles with clang in MSVC mode, links with
 lld-link, stamps DriverVer into a copy of the INX and, with Feature_PackOne, copies the .sys,
-.pdb and .inf into Install/<OS>/ARM64 as the Windows build does. Without a project it builds
+.pdb and .inf into Install/<OS>/ARM64 or Install/<OS>/amd64 as the Windows build does. Without a project it builds
 ${DEFAULT_PROJECTS[*]}.
 
 A package whose INF lists ${ICD_DLL} (viogpu3d's) also gets Mesa's Venus Vulkan driver, from
@@ -121,6 +124,7 @@ Environment:
   LLVM_BIN           folder of the LLVM tools (default: lld-link on PATH, else Homebrew's lld or
                      newest lld@N, then the rest from Homebrew's llvm of that version, else llvm)
   STAMPINF_DATE      MM/DD/YYYY for DriverVer (default: today)
+  EXTRA_CFLAGS       more clang-cl switches for every source file, split on spaces
   _RHEL_RELEASE_VERSION_, _BUILD_MAJOR_VERSION_, _BUILD_MINOR_VERSION_
                      driver version parts, as with MSBuild (defaults from build/Driver.RHEL.props)
   TEST_CERT_SUBJECT  subject of a new test certificate (default: /CN=OSMates GPU Test)
@@ -264,10 +268,16 @@ llvm_tool() {
 }
 
 setup_kits() {
-    WDK_ROOT="${WDK_DIR}/microsoft.windows.wdk.arm64/c"
+    local pkg_arch lib_arch
+    case "${ARCH}" in
+        ARM64) pkg_arch=arm64 lib_arch=arm64 ;;
+        x64) pkg_arch=x64 lib_arch=x64 ;;
+        *) die "unknown architecture ${ARCH}" ;;
+    esac
+    WDK_ROOT="${WDK_DIR}/microsoft.windows.wdk.${pkg_arch}/c"
     SDK_ROOT="${WDK_DIR}/microsoft.windows.sdk.cpp/c"
-    SDK_ARM64_ROOT="${WDK_DIR}/microsoft.windows.sdk.cpp.arm64/c"
-    [[ -d "${WDK_ROOT}/Include" && -d "${SDK_ROOT}/Include" && -d "${SDK_ARM64_ROOT}/um" ]] ||
+    SDK_ARCH_ROOT="${WDK_DIR}/microsoft.windows.sdk.cpp.${pkg_arch}/c"
+    [[ -d "${WDK_ROOT}/Include" && -d "${SDK_ROOT}/Include" && -d "${SDK_ARCH_ROOT}/um" ]] ||
         die "no unpacked kits in ${WDK_DIR}; run Tools/build-macos.sh fetch"
     KIT=$(cd "${WDK_ROOT}/Include" && ls -d 10.* | sort | tail -1)
     KM_INC="${WDK_ROOT}/Include/${KIT}/km"
@@ -276,9 +286,11 @@ setup_kits() {
     WDK_UM_INC="${WDK_ROOT}/Include/${KIT}/um"
     SDK_SHARED_INC="${SDK_ROOT}/Include/${KIT}/shared"
     UM_INC="${SDK_ROOT}/Include/${KIT}/um"
-    DDK_LIB="${WDK_ROOT}/Lib/${KIT}/km/arm64"
-    SDK_LIB="${SDK_ARM64_ROOT}/um/arm64"
-    [[ -f "${DDK_LIB}/ntoskrnl.lib" && -f "${SDK_LIB}/arm64rt.lib" ]] || die "kit libraries missing in ${WDK_DIR}"
+    lib_arch_machine=${lib_arch}
+    DDK_LIB="${WDK_ROOT}/Lib/${KIT}/km/${lib_arch}"
+    SDK_LIB="${SDK_ARCH_ROOT}/um/${lib_arch}"
+    [[ -f "${DDK_LIB}/ntoskrnl.lib" && -d "${SDK_LIB}" ]] || die "kit libraries missing in ${WDK_DIR}"
+    [[ "${ARCH}" != ARM64 || -f "${SDK_LIB}/arm64rt.lib" ]] || die "kit libraries missing in ${WDK_DIR}"
     [[ -f "${KM_INC}/NTDDK.H" && -f "${REPO}/BUILD/DRIVER.COMMON.PROPS" ]] ||
         die "${WDK_DIR} and ${REPO} must be on a case-insensitive volume"
 
@@ -291,19 +303,23 @@ setup_kits() {
 }
 
 setup_config() {
+    case "${ARCH}" in
+        ARM64) TARGET_ARCH=ARM64 ;;
+        x64) TARGET_ARCH=amd64 ;;
+    esac
     case "${CONFIG}" in
         "Win11 Release")
             TARGET_OS=Win11
-            INF_ARCH="ARM64.10.0...16299"
+            INF_ARCH="${TARGET_ARCH}.10.0...16299"
             ;;
         "Win10 Release")
             TARGET_OS=Win10
-            INF_ARCH="ARM64.10.0"
+            INF_ARCH="${TARGET_ARCH}.10.0"
             ;;
         *) die "unknown configuration ${CONFIG}" ;;
     esac
     NT_TARGET_MAJ=100
-    CFG_MATCH="${CONFIG}|ARM64"
+    CFG_MATCH="${CONFIG}|${ARCH}"
 
     local rhel="${REPO}/build/Driver.RHEL.props" vendor="${REPO}/build/Driver.Vendor.props"
     RHEL_RELEASE_VERSION="${_RHEL_RELEASE_VERSION_:-$(xp "string(//*[local-name()='_RHEL_RELEASE_VERSION_'])" "${rhel}")}"
@@ -321,7 +337,7 @@ xp() {
 # MSBuild property: the configuration's PropertyGroup first, then an unconditioned one.
 prop() {
     local file=$1 name=$2 value
-    value=$(xp "string((//*[local-name()='PropertyGroup'][contains(@Condition,'${CFG_MATCH}')]/*[local-name()='${name}'])[1])" "${file}")
+    value=$(xp "string((//*[local-name()='PropertyGroup'][contains(@Condition,\"'${CFG_MATCH}'\")]/*[local-name()='${name}'])[1])" "${file}")
     [[ -n "${value}" ]] ||
         value=$(xp "string((//*[local-name()='PropertyGroup'][not(@Condition)]/*[local-name()='${name}'])[1])" "${file}")
     printf '%s' "${value}"
@@ -330,7 +346,7 @@ prop() {
 # Item definition metadata of the unconditioned groups and then the configuration's, joined with ';'.
 meta() {
     local file=$1 tool=$2 name=$3 sel
-    for sel in "not(@Condition)" "contains(@Condition,'${CFG_MATCH}')"; do
+    for sel in "not(@Condition)" "contains(@Condition,\"'${CFG_MATCH}'\")"; do
         xp "string((//*[local-name()='ItemDefinitionGroup'][${sel}]/*[local-name()='${tool}']/*[local-name()='${name}'])[1])" "${file}"
         printf ';'
     done
@@ -410,29 +426,48 @@ EOF
     done
 }
 
-# The WindowsKernelModeDriver10.0 toolset's switches for ARM64 (WindowsDriver.Common.props,
-# WindowsDriver.Shared.props, WindowsDriver.arm64.props, WindowsDriver.OS.props in the WDK).
+# The WindowsKernelModeDriver10.0 toolset's switches for ARM64 and x64 (WindowsDriver.Common.props,
+# WindowsDriver.Shared.props, WindowsDriver.arm64.props or .x64.props, WindowsDriver.OS.props in the WDK).
 compile_flags() {
     local allow_date_time=$1
-    CFLAGS=(--driver-mode=cl --target=aarch64-pc-windows-msvc -fms-compatibility-version=19.50 /nologo /c
+    local target arch_defs
+    if [[ "${ARCH}" == x64 ]]; then
+        # clang-cl defines __inbyte and the other port I/O functions in intrin.h, which MSVC has as intrinsics
+        target=x86_64-pc-windows-msvc arch_defs=(-D_WIN64 -D_AMD64_ -DAMD64 /FIintrin.h)
+    else
+        target=aarch64-pc-windows-msvc arch_defs=(-D_ARM64_ -DARM64)
+    fi
+    CFLAGS=(--driver-mode=cl "--target=${target}" -fms-compatibility-version=19.50 /nologo /c
         /kernel /GS /guard:cf /Gy /GF /Zp8 /Zc:wchar_t- /GR- /Z7 /W3 /Ox /Os /Oy-
         /FI"${SDK_SHARED_INC}/warning.h"
         -Wno-nonportable-include-path -Wno-microsoft-include -Wno-pragma-pack -Wno-unknown-pragmas
         -Wno-error=incompatible-function-pointer-types
-        -D_ARM64_ -DARM64 -D_USE_DECLSPECS_FOR_SAL=1 -DSTD_CALL
+        "${arch_defs[@]}" -D_USE_DECLSPECS_FOR_SAL=1 -DSTD_CALL
         -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DWINNT=1 -DNTDDI_VERSION=0x0A000000
-        "-DVENDOR_VER=RHEL.ver" "-DVER_OS=${TARGET_OS}" -DVER_ARCH=ARM64
+        "-DVENDOR_VER=RHEL.ver" "-DVER_OS=${TARGET_OS}" "-DVER_ARCH=${ARCH}"
         "-DCOPYRIGHT_CURRENT_YEAR=${COPYRIGHT_CURRENT_YEAR}"
         "-D_BUILD_MAJOR_VERSION_=${BUILD_MAJOR_VERSION}" "-D_BUILD_MINOR_VERSION_=${BUILD_MINOR_VERSION}"
         "-D_NT_TARGET_MAJ=${NT_TARGET_MAJ}" "-D_RHEL_RELEASE_VERSION_=${RHEL_RELEASE_VERSION}"
         "-DRHEL_COPYRIGHT_STARTING_YEAR=${RHEL_COPYRIGHT_STARTING_YEAR}")
     [[ "${allow_date_time}" == 1 ]] || CFLAGS+=(/d1nodatetime)
+    # Extra switches, such as warnings closer to the WDK's /W4 /WX, which this build does not turn on.
+    if [[ -n "${EXTRA_CFLAGS:-}" ]]; then
+        local extra
+        read -r -a extra <<<"${EXTRA_CFLAGS}"
+        CFLAGS+=("${extra[@]}")
+    fi
 }
 
 rc_flags() {
-    RCFLAGS=(/D_ARM64_=1 /DARM64=1 /D_USE_DECLSPECS_FOR_SAL=1 /DSTD_CALL
+    local arch_defs
+    if [[ "${ARCH}" == x64 ]]; then
+        arch_defs=(/D_WIN64 /D_AMD64_=1 /DAMD64=1)
+    else
+        arch_defs=(/D_ARM64_=1 /DARM64=1)
+    fi
+    RCFLAGS=("${arch_defs[@]}" /D_USE_DECLSPECS_FOR_SAL=1 /DSTD_CALL
         /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DWINNT=1 /DNTDDI_VERSION=0x0A000000
-        /DVENDOR_VER=RHEL.ver "/DVER_OS=${TARGET_OS}" /DVER_ARCH=ARM64
+        /DVENDOR_VER=RHEL.ver "/DVER_OS=${TARGET_OS}" "/DVER_ARCH=${ARCH}"
         "/DCOPYRIGHT_CURRENT_YEAR=${COPYRIGHT_CURRENT_YEAR}"
         "/D_BUILD_MAJOR_VERSION_=${BUILD_MAJOR_VERSION}" "/D_BUILD_MINOR_VERSION_=${BUILD_MINOR_VERSION}"
         "/D_NT_TARGET_MAJ=${NT_TARGET_MAJ}" "/D_RHEL_RELEASE_VERSION_=${RHEL_RELEASE_VERSION}"
@@ -588,21 +623,33 @@ EOF
 pack_venus_icd() {
     local pack=$1 tmp
     command -v ninja >/dev/null || die "packing the Venus Vulkan driver needs ninja"
-    check_icd_build "${VENUS_ICD_DIR}" coff-arm64 virtio_icd.aarch64.json
-    check_icd_build "${VENUS_ICD_ARM64EC_DIR}" coff-arm64ec virtio_icd.aarch64.json
+    local manifest=virtio_icd.aarch64.json
+    if [[ "${ARCH}" == x64 ]]; then
+        manifest=virtio_icd.x86_64.json
+        check_icd_build "${VENUS_ICD_DIR}" coff-x86-64 "${manifest}"
+    else
+        check_icd_build "${VENUS_ICD_DIR}" coff-arm64 "${manifest}"
+        check_icd_build "${VENUS_ICD_ARM64EC_DIR}" coff-arm64ec "${manifest}"
+    fi
     check_icd_build "${VENUS_ICD_X86_DIR}" coff-i386 virtio_icd.i686.json
     tmp=$(mktemp -d)
     mkdir -p "${tmp}/arm64x" "${tmp}/x86"
-    version_resource vulkan_virtio.rc arm64 ARM64 "${tmp}/arm64x/vulkan_virtio.res.o"
+    if [[ "${ARCH}" == x64 ]]; then
+        version_resource vulkan_virtio.rc x64 x64 "${tmp}/arm64x/vulkan_virtio.res.o"
+        link_icd "${tmp}/arm64x" "${tmp}/arm64x/vulkan_virtio.res.o" "${VENUS_ICD_DIR}" ||
+            { rm -rf "${tmp}"; die "the link of ${ICD_DLL} failed"; }
+    else
+        version_resource vulkan_virtio.rc arm64 ARM64 "${tmp}/arm64x/vulkan_virtio.res.o"
+        link_icd "${tmp}/arm64x" "${tmp}/arm64x/vulkan_virtio.res.o" "${VENUS_ICD_ARM64EC_DIR}" "${VENUS_ICD_DIR}" ||
+            { rm -rf "${tmp}"; die "the ARM64X link of ${ICD_DLL} failed"; }
+    fi
     version_resource vulkan_virtio.rc x86 x86 "${tmp}/x86/vulkan_virtio.res.o" VIOGPU3D_ICD_X86
-    link_icd "${tmp}/arm64x" "${tmp}/arm64x/vulkan_virtio.res.o" "${VENUS_ICD_ARM64EC_DIR}" "${VENUS_ICD_DIR}" ||
-        { rm -rf "${tmp}"; die "the ARM64X link of ${ICD_DLL} failed"; }
     link_icd "${tmp}/x86" "${tmp}/x86/vulkan_virtio.res.o" "${VENUS_ICD_X86_DIR}" ||
         { rm -rf "${tmp}"; die "the link of ${ICD_DLL_X86} failed"; }
     cp "${tmp}/arm64x/vulkan_virtio.dll" "${pack}/${ICD_DLL}"
     cp "${tmp}/x86/vulkan_virtio.dll" "${pack}/${ICD_DLL_X86}"
     rm -rf "${tmp}"
-    cp "${VENUS_ICD_DIR}/virtio_icd.aarch64.json" "${pack}/vulkan_virtio.json"
+    cp "${VENUS_ICD_DIR}/${manifest}" "${pack}/vulkan_virtio.json"
     sed 's/"\.\\\\vulkan_virtio\.dll"/".\\\\vulkan_virtio_x86.dll"/' "${VENUS_ICD_X86_DIR}/virtio_icd.i686.json" \
         >"${pack}/vulkan_virtio_x86.json"
     note "packed the Venus Vulkan drivers of ${VENUS_ICD_DIR}, ${VENUS_ICD_ARM64EC_DIR} (one ARM64X DLL) and" \
@@ -618,11 +665,24 @@ UMD_SOURCES=(umd_adapter_info.c umd_backend.c umd_backend12.c umd_blob_map.c umd
 UMD_DXVK_LIBS=(src/d3d11/libd3d11_umd.a src/dxgi/libdxgi_umd.a src/dxvk/libdxvk.a src/spirv/libspirv.a
     src/util/libutil.a src/vulkan/libvkcommon.a src/wsi/libwsi.a subprojects/dxbc-spirv/libdxbc_spv.a
     subprojects/libdisplay-info/libdisplay-info.a)
-# The native and ARM64EC views of the ARM64X driver, and the x86 driver.
+# On ARM64 the native and ARM64EC views of the ARM64X driver, on x64 the x64 driver; then the x86 driver for WOW64.
+# set_umd_arch sets these for --arch.
 UMD_ARCHES=(aarch64 arm64ec i686)
+UMD_NATIVE=aarch64
+VKD3D_NATIVE=arm64x
+UMD_OUT_ARCH=arm64
+
+set_umd_arch() {
+    if [[ "${ARCH}" == x64 ]]; then
+        UMD_ARCHES=(x86_64 i686)
+        UMD_NATIVE=x86_64
+        VKD3D_NATIVE=x86_64
+        UMD_OUT_ARCH=amd64
+    fi
+}
 
 umd_out() {
-    printf '%s/objfre_%s_arm64' "${UMD_DIR}" "$(printf '%s' "${TARGET_OS}" | tr '[:upper:]' '[:lower:]')"
+    printf '%s/objfre_%s_%s' "${UMD_DIR}" "$(printf '%s' "${TARGET_OS}" | tr '[:upper:]' '[:lower:]')" "${UMD_OUT_ARCH}"
 }
 
 # The display DDI headers mingw-w64 lacks, linked from the kits: the kits stay outside the tree.
@@ -659,6 +719,7 @@ umd_dxvk_build() {
     [[ -n "${glslang}" ]] || die "--d3d-umd needs glslang for DXVK's shaders (brew install glslang)"
     # ARM64EC code is ARM64 code; DXVK's meson tells only x86 apart.
     [[ "${arch}" != i686 ]] || family=x86
+    [[ "${arch}" != x86_64 ]] || family=x86_64
     mkdir -p "${dir}"
     cat >"${cross}.new" <<EOF
 [binaries]
@@ -825,6 +886,11 @@ cpp_link_args = ['-marm64x']
             family=x86
             cpu=i686
             ;;
+        x86_64)
+            triple=x86_64-w64-mingw32
+            family=x86_64
+            cpu=x86_64
+            ;;
         *) die "no vkd3d-proton target ${target}" ;;
     esac
     [[ -x "${mingw}/${triple}-widl" ]] || die "no ${triple}-widl in ${mingw}; vkd3d-proton needs it for its headers"
@@ -870,6 +936,7 @@ umd_vkd3d_abi_check() {
     local build="$1/vkd3d/$3/build" cc="$2/aarch64-w64-mingw32-clang" generated
     local idl="${UMD_DIR}/vkd3d-proton/include/vkd3d_device_vkd3d_ext.idl"
     [[ "$3" != i686 ]] || cc="$2/i686-w64-mingw32-clang"
+    [[ "$3" != x86_64 ]] || cc="$2/x86_64-w64-mingw32-clang"
     # widl writes the headers of vkd3d-proton's IDL into the private folder of the target that first needs them.
     generated=$(find "${build}/libs" -name vkd3d_device_vkd3d_ext.h -print | head -1)
     [[ -n "${generated}" ]] || die "vkd3d-proton's build of $3 has no vkd3d_device_vkd3d_ext.h"
@@ -944,46 +1011,60 @@ build_d3d_umd() {
     done
 
     umd_vkd3d_source
-    for target in arm64x i686; do
+    for target in "${VKD3D_NATIVE}" i686; do
         note "vkd3d-proton $(vkd3d_recorded | cut -c1-12) for ${target}"
         umd_vkd3d_build "${out}" "${mingw}" "${target}"
         umd_vkd3d_abi_check "${out}" "${mingw}" "${target}"
     done
 
     rm -f "${out}/triton_null.dll" "${out}/triton_null_x86.dll"
-    "${mingw}/arm64ec-w64-mingw32-clang" -marm64x -shared -o "${out}/triton_null.dll" \
-        "${UMD_DIR}/triton/triton_null.def" "${out}/aarch64/obj/triton_backend_null.o" \
-        "${out}/arm64ec/obj/triton_backend_null.o" "${out}/aarch64/libtriton.a" "${out}/arm64ec/libtriton.a" \
-        -static -ldxguid
+    if [[ "${ARCH}" == x64 ]]; then
+        "${mingw}/x86_64-w64-mingw32-clang" -shared -o "${out}/triton_null.dll" "${UMD_DIR}/triton/triton_null.def" \
+            "${out}/x86_64/obj/triton_backend_null.o" "${out}/x86_64/libtriton.a" -static -ldxguid
+    else
+        "${mingw}/arm64ec-w64-mingw32-clang" -marm64x -shared -o "${out}/triton_null.dll" \
+            "${UMD_DIR}/triton/triton_null.def" "${out}/aarch64/obj/triton_backend_null.o" \
+            "${out}/arm64ec/obj/triton_backend_null.o" "${out}/aarch64/libtriton.a" "${out}/arm64ec/libtriton.a" \
+            -static -ldxguid
+    fi
     "${mingw}/i686-w64-mingw32-clang" -shared -o "${out}/triton_null_x86.dll" "${UMD_DIR}/triton/triton_null.def" \
         "${out}/i686/obj/triton_backend_null.o" "${out}/i686/libtriton.a" -static -ldxguid
     note "Triton links with the null backend: ${out#"${REPO}"/}/triton_null.dll, triton_null_x86.dll"
 
     copyright_years "$(prop "${REPO}/viogpu3d/viogpu3d/viogpu3d.props" CopyrightStrings)"
-    version_resource viogpu3d_umd.rc arm64 ARM64 "${out}/aarch64/obj/viogpu3d_umd.res.o"
+    local machine=arm64 ver_arch=ARM64
+    [[ "${ARCH}" != x64 ]] || machine=x64 ver_arch=x64
+    version_resource viogpu3d_umd.rc "${machine}" "${ver_arch}" "${out}/${UMD_NATIVE}/obj/viogpu3d_umd.res.o"
     version_resource viogpu3d_umd.rc x86 x86 "${out}/i686/obj/viogpu3d_umd.res.o" VIOGPU3D_UMD_X86
-    version_resource vkd3d/viogpu3d_vkd3d.rc arm64 ARM64 "${out}/vkd3d/arm64x/viogpu3d_vkd3d.res.o"
+    version_resource vkd3d/viogpu3d_vkd3d.rc "${machine}" "${ver_arch}" \
+        "${out}/vkd3d/${VKD3D_NATIVE}/viogpu3d_vkd3d.res.o"
     version_resource vkd3d/viogpu3d_vkd3d.rc x86 x86 "${out}/vkd3d/i686/viogpu3d_vkd3d.res.o" VIOGPU3D_VKD3D_X86
     rm -f "${out}/${VKD3D_DLL}" "${out}/${VKD3D_DLL_X86}"
-    umd_vkd3d_link "${out}" arm64x "${out}/vkd3d/arm64x/viogpu3d_vkd3d.res.o" "${out}/${VKD3D_DLL}" ||
-        die "the link of ${VKD3D_DLL} failed"
+    umd_vkd3d_link "${out}" "${VKD3D_NATIVE}" "${out}/vkd3d/${VKD3D_NATIVE}/viogpu3d_vkd3d.res.o" \
+        "${out}/${VKD3D_DLL}" || die "the link of ${VKD3D_DLL} failed"
     umd_vkd3d_link "${out}" i686 "${out}/vkd3d/i686/viogpu3d_vkd3d.res.o" "${out}/${VKD3D_DLL_X86}" ||
         die "the link of ${VKD3D_DLL_X86} failed"
 
     while IFS= read -r line; do
         inputs+=("${line}")
-    done < <(umd_inputs "${out}" aarch64 arm64ec)
+    done < <(umd_inputs "${out}" "${UMD_ARCHES[@]:0:${#UMD_ARCHES[@]}-1}")
     while IFS= read -r line; do
         inputs_x86+=("${line}")
     done < <(umd_inputs "${out}" i686)
     rm -f "${out}/${UMD_DLL}" "${out}/${UMD_DLL_X86}"
-    "${mingw}/arm64ec-w64-mingw32-clang++" -marm64x -shared -g -o "${out}/${UMD_DLL}" "${UMD_DIR}/viogpu3d_umd.def" \
-        "${out}/aarch64/obj/viogpu3d_umd.res.o" "${inputs[@]}" -static -ldxguid -lversion \
-        "-Wl,--pdb=${out}/viogpu3d_umd.pdb"
+    if [[ "${ARCH}" == x64 ]]; then
+        "${mingw}/x86_64-w64-mingw32-clang++" -shared -g -o "${out}/${UMD_DLL}" "${UMD_DIR}/viogpu3d_umd.def" \
+            "${out}/x86_64/obj/viogpu3d_umd.res.o" "${inputs[@]}" -static -ldxguid -lversion \
+            "-Wl,--pdb=${out}/viogpu3d_umd.pdb"
+    else
+        "${mingw}/arm64ec-w64-mingw32-clang++" -marm64x -shared -g -o "${out}/${UMD_DLL}" \
+            "${UMD_DIR}/viogpu3d_umd.def" "${out}/aarch64/obj/viogpu3d_umd.res.o" "${inputs[@]}" -static -ldxguid \
+            -lversion "-Wl,--pdb=${out}/viogpu3d_umd.pdb"
+    fi
     "${mingw}/i686-w64-mingw32-clang++" -shared -g -o "${out}/${UMD_DLL_X86}" "${UMD_DIR}/viogpu3d_umd.def" \
         "${out}/i686/obj/viogpu3d_umd.res.o" "${inputs_x86[@]}" -static -ldxguid -lversion \
         "-Wl,--pdb=${out}/viogpu3d_umd_x86.pdb"
-    note "built ${out#"${REPO}"/}/${UMD_DLL} and ${VKD3D_DLL} (ARM64X), ${UMD_DLL_X86} and ${VKD3D_DLL_X86}," \
+    note "built ${out#"${REPO}"/}/${UMD_DLL} and ${VKD3D_DLL} (${ARCH}), ${UMD_DLL_X86} and ${VKD3D_DLL_X86}," \
         "version ${STAMPINF_VERSION}"
 }
 
@@ -1274,7 +1355,7 @@ toolchain_notices() {
     echo "libmingwex (gdtoa among it), and LLVM's libc++, libc++abi, libunwind and compiler-rt builtins. Their"
     echo "licences, as llvm-mingw ships them:"
     for root in "$@"; do
-        for file in "${root}/aarch64-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt" \
+        for file in "${root}/${UMD_NATIVE/arm64ec/aarch64}-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt" \
             "${root}/i686-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt" "${root}/LICENSE.TXT"; do
             [[ -f "${file}" ]] || die "no ${file#"${root}"/} in llvm-mingw ${root}"
             for known in "${seen[@]+"${seen[@]}"}"; do
@@ -1296,9 +1377,12 @@ write_notices() {
     out=$(umd_out)
     src="${out}/dxvk-src"
     [[ -f "${src}/LICENSE" ]] || die "${PROJ}: no DXVK copy in ${out#"${REPO}"/} for the notices; pass --d3d-umd"
-    for dir in "${VENUS_ICD_DIR}" "${VENUS_ICD_ARM64EC_DIR}" "${VENUS_ICD_X86_DIR}"; do
+    local icds=("${VENUS_ICD_DIR}" "${VENUS_ICD_ARM64EC_DIR}" "${VENUS_ICD_X86_DIR}") mesa_builds=()
+    [[ "${ARCH}" != x64 ]] || icds=("${VENUS_ICD_DIR}" "${VENUS_ICD_X86_DIR}")
+    for dir in "${icds[@]}"; do
         root=$(icd_toolchain "${dir}")
         toolchains+=("${root}")
+        mesa_builds+=("$(mesa_build_of "${dir}")")
     done
     {
         echo "${UMD_DLL}, ${UMD_DLL_X86}, ${VKD3D_DLL}, ${VKD3D_DLL_X86}, ${ICD_DLL} and ${ICD_DLL_X86}"
@@ -1317,11 +1401,11 @@ write_notices() {
             cat "${licence}"
         done
         echo
-        vkd3d_notices "${out}/vkd3d/arm64x/build" "${out}/vkd3d/i686/build" || die "the vkd3d-proton notices failed"
+        vkd3d_notices "${out}/vkd3d/${VKD3D_NATIVE}/build" "${out}/vkd3d/i686/build" ||
+            die "the vkd3d-proton notices failed"
         toolchain_notices "${toolchains[@]}"
         echo
-        mesa_notices "$(mesa_build_of "${VENUS_ICD_DIR}")" "$(mesa_build_of "${VENUS_ICD_ARM64EC_DIR}")" \
-            "$(mesa_build_of "${VENUS_ICD_X86_DIR}")" || die "the Mesa notices failed"
+        mesa_notices "${mesa_builds[@]}" || die "the Mesa notices failed"
     } >"${pack}/${UMD_NOTICES}" || die "${PROJ}: could not write ${UMD_NOTICES}"
     note "wrote ${UMD_NOTICES}"
 }
@@ -1345,7 +1429,7 @@ pack_inf_files() {
         mesa_src=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["directories"]["source"])' \
             "$(mesa_build_of "${VENUS_ICD_DIR}")/meson-info/meson-info.json")
         LLVM_OBJDUMP="$(llvm_tool llvm-objdump)" LLVM_READOBJ="$(llvm_tool llvm-readobj)" MESA_SRC="${mesa_src}" \
-            MINGW_DIR="${MINGW_DIR}" sh "${UMD_DIR}/tests/check-package.sh" "${pack}" || die "the package check of ${pack#"${REPO}"/} failed"
+            MINGW_DIR="${MINGW_DIR}" PACKAGE_ARCH="${ARCH}" sh "${UMD_DIR}/tests/check-package.sh" "${pack}" || die "the package check of ${pack#"${REPO}"/} failed"
     fi
 }
 
@@ -1433,7 +1517,7 @@ build_project() {
 
     if [[ "${type}" == StaticLibrary ]]; then
         rm -f "${OUTDIR}/${target_name}.lib"
-        "${LLVM_LIB}" /nologo /machine:arm64 "/out:${OUTDIR}/${target_name}.lib" "${objs[@]}"
+        "${LLVM_LIB}" /nologo "/machine:${lib_arch_machine}" "/out:${OUTDIR}/${target_name}.lib" "${objs[@]}"
         return
     fi
     [[ "${type}" == Driver ]] || die "${PROJ}: ConfigurationType ${type} is not supported"
@@ -1455,10 +1539,12 @@ build_project() {
         objs+=("${res}")
     done < <(items "${PROJ}" ResourceCompile)
 
-    # The toolset's own libraries in its order: arm64rt.lib (WindowsDriver.arm64.props), then
+    # The toolset's own libraries in its order: arm64rt.lib (WindowsDriver.arm64.props, ARM64 only), then
     # WindowsDriver.KernelMode.Wdm.props', then the project's.
-    local libs=("${SDK_LIB}/arm64rt.lib" "${DDK_LIB}/BufferOverflowFastFailK.lib" "${DDK_LIB}/ntoskrnl.lib"
-        "${DDK_LIB}/hal.lib" "${DDK_LIB}/wmilib.lib")
+    local libs=()
+    [[ "${ARCH}" != ARM64 ]] || libs+=("${SDK_LIB}/arm64rt.lib")
+    libs+=("${DDK_LIB}/BufferOverflowFastFailK.lib" "${DDK_LIB}/ntoskrnl.lib" "${DDK_LIB}/hal.lib"
+        "${DDK_LIB}/wmilib.lib")
     while IFS= read -r line; do
         libs+=("${line}")
     done < <(split "$(expand "$(meta "${PROJ}" Link AdditionalDependencies)")")
@@ -1469,7 +1555,7 @@ build_project() {
 
     local sys="${OUTDIR}/${target_name}.sys"
     rm -f "${sys}"
-    "${LLD_LINK}" /nologo /machine:arm64 /driver /subsystem:native,10.00 /entry:GsDriverEntry /nodefaultlib \
+    "${LLD_LINK}" /nologo "/machine:${lib_arch_machine}" /driver /subsystem:native,10.00 /entry:GsDriverEntry /nodefaultlib \
         /merge:_TEXT=.text /merge:_PAGE=PAGE \
         /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP /section:INIT,DER \
         /section:.rsrc,DR /opt:ref /opt:icf /release /version:10.0 /osversion:10.0 /stack:0x40000,0x2000 \
@@ -1489,7 +1575,7 @@ build_project() {
         local prefix
         prefix=$(prop "${PROJ_DIR}/${target_name}.props" PackOne_DestinationPrefix)
         pack=$(abs_path "${prefix//\\//}")
-        pack="$(cd "${pack}" && pwd)/Install/${TARGET_OS}/ARM64"
+        pack="$(cd "${pack}" && pwd)/Install/${TARGET_OS}/${TARGET_ARCH}"
         rm -rf "${pack}"
         mkdir -p "${pack}"
         cp "${sys}" "${OUTDIR}/${target_name}.pdb" "${inf}" "${pack}/"
@@ -1546,6 +1632,7 @@ test_sign() {
 
 main() {
     CONFIG="Win11 Release"
+    ARCH=ARM64
     local sign=false d3d_umd=false projects=() project
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1555,6 +1642,10 @@ main() {
                 ;;
             --config)
                 CONFIG=${2:?}
+                shift
+                ;;
+            --arch)
+                ARCH=${2:?}
                 shift
                 ;;
             --test-sign) sign=true ;;
@@ -1589,6 +1680,7 @@ main() {
 
     setup_kits
     setup_config
+    set_umd_arch
     if [[ "${d3d_umd}" == true ]]; then
         build_d3d_umd
     fi
