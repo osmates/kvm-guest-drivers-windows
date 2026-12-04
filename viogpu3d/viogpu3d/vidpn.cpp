@@ -810,22 +810,51 @@ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
             {
                 DestroyFrameBufferObj(FALSE);
                 pCurrentMode->Flags.FrameBufferIsActive = FALSE;
+                pCurrentMode->FrameBuffer.Ptr = NULL;
             }
-            CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode);
+            NTSTATUS status = CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode);
             DbgPrint(TRACE_LEVEL_ERROR,
-                     ("%s device: setting current mode %d (%d x %d)\n",
+                     ("%s device: setting current mode %d (%d x %d): %x\n",
                       __FUNCTION__,
                       Mode,
                       m_ModeInfo[idx].VisScreenWidth,
-                      m_ModeInfo[idx].VisScreenHeight));
-            return STATUS_SUCCESS;
+                      m_ModeInfo[idx].VisScreenHeight,
+                      status));
+            return status;
         }
     }
     DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed\n", __FUNCTION__));
     return STATUS_UNSUCCESSFUL;
 }
 
-void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode)
+NTSTATUS VioGpuVidPN::GrowFrameSegment(UINT size)
+{
+    PAGED_CODE();
+
+    VioGpuMemSegment *pSegment = &m_pAdapter->frameSegment;
+    UINT old = (UINT)pSegment->GetSize();
+    if (size <= old)
+    {
+        return STATUS_SUCCESS;
+    }
+    // Whole MiB, so that a few pixels more do not take a new segment each time.
+    UINT grown = (size + 0xFFFFF) & ~0xFFFFFu;
+    PHYSICAL_ADDRESS noPa = {};
+    pSegment->Close();
+    if (pSegment->Init(grown, &noPa))
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("%s the framebuffer grew from %u to %u bytes\n", __FUNCTION__, old, grown));
+        return STATUS_SUCCESS;
+    }
+    DbgPrint(TRACE_LEVEL_FATAL, ("%s no %u bytes for the framebuffer\n", __FUNCTION__, grown));
+    if (old != 0 && !pSegment->Init(old, &noPa))
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("%s the framebuffer of %u bytes is gone too\n", __FUNCTION__, old));
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+NTSTATUS VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode)
 {
     UINT resid, format, size;
     VioGpuObj *obj;
@@ -837,27 +866,29 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
     format = ColorFormat(pCurrentMode->DispInfo.ColorFormat);
     DbgPrint(TRACE_LEVEL_INFORMATION,
              ("---> %s - (%d -> %d)\n", __FUNCTION__, pCurrentMode->DispInfo.ColorFormat, format));
-    resid = m_pAdapter->resourceIdr.GetId();
-    m_pAdapter->ctrlQueue.CreateResource(resid, format, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight);
+    // No object holds the segment now: the mode's own framebuffer went before this one is made.
+    NTSTATUS status = GrowFrameSegment(size);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
     obj = new (NonPagedPoolNx) VioGpuObj();
-    if (!obj->Init(size, &m_pAdapter->frameSegment))
+    if (obj == NULL || !obj->Init(size, &m_pAdapter->frameSegment))
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s Failed to init obj size = %d\n", __FUNCTION__, size));
         delete obj;
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    resid = m_pAdapter->resourceIdr.GetId();
+    m_pAdapter->ctrlQueue.CreateResource(resid, format, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight);
 
     GpuObjectAttach(resid, obj);
-    // long* pvAddr = (long*)m_FrameSegment.GetVirtualAddress();
-    // for (int i = 0; i < 0x8000 / 4; i += 1) {
-    //     pvAddr[i] = 0x00ff8800;
-    // };
-    resid = 1;
 
     m_pFrameBuf = obj;
     pCurrentMode->FrameBuffer.Ptr = obj->GetVirtualAddress();
     pCurrentMode->Flags.FrameBufferIsActive = TRUE;
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+    return STATUS_SUCCESS;
 }
 
 void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
@@ -2311,10 +2342,8 @@ void VioGpuVidPN::SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres)
     }
     tmpModeInfo.XResolution = m_pAdapter->IsFlexResolution() ? xres : max(MIN_WIDTH_SIZE, xres);
     tmpModeInfo.YResolution = m_pAdapter->IsFlexResolution() ? yres : max(MIN_HEIGHT_SIZE, yres);
-    // The framebuffer is sized after the mode list at start, this mode included; a larger display waits for a restart.
-    ULONGLONG bytes = (ULONGLONG)tmpModeInfo.XResolution * tmpModeInfo.YResolution * 4;
-    SIZE_T room = m_pAdapter->frameSegment.GetSize();
-    if (!IsDisplaySizeSupported(tmpModeInfo.XResolution, tmpModeInfo.YResolution) || (room != 0 && bytes > room))
+    // The framebuffer grows when a larger mode is set.
+    if (!IsDisplaySizeSupported(tmpModeInfo.XResolution, tmpModeInfo.YResolution))
     {
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("%s: (%dx%d) is past what this start supports\n",

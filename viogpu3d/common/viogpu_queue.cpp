@@ -1004,6 +1004,7 @@ void VioGpuMemSegment::Close(void)
         m_bMapped = FALSE;
     }
     m_pVAddr = NULL;
+    m_Size = 0;
 
     delete[] reinterpret_cast<PBYTE>(m_pSGList);
     m_pSGList = NULL;

@@ -88,7 +88,8 @@ class VioGpuVidPN
 
     NTSTATUS GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo);
 
-    void CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
+    NTSTATUS GrowFrameSegment(UINT size);
+    NTSTATUS CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
     void DestroyFrameBufferObj(BOOLEAN bReset);
 
     BOOLEAN GpuObjectAttach(UINT res_id, VioGpuObj *obj);
