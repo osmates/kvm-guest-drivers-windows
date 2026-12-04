@@ -2185,11 +2185,6 @@ void VioGpu3dAdapter::ReleaseAllocation(DXGKARG_RELEASE_HANDLE release)
     m_DxgkInterface.DxgkCbReleaseHandleData(releaseHandleData);
 }
 
-static void WriteProgressFence(volatile UINT64 *pFence, UINT64 value)
-{
-    InterlockedExchange64((volatile LONG64 *)pFence, (LONG64)value);
-}
-
 void VioGpu3dAdapter::ReportFenceSignaled(UINT node)
 {
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt;
@@ -2208,6 +2203,29 @@ void VioGpu3dAdapter::ReportSuspend(HANDLE hContext, UINT64 fence)
     interrupt.SuspendContextCompleted.hContext = hContext;
     interrupt.SuspendContextCompleted.ContextSuspendFence = fence;
     NotifyInterrupt(&interrupt, TRUE);
+}
+
+// Only rises: dxgkrnl sets a lost device's fences to the top, which a later completion must not lower.
+void VioGpu3dAdapter::SignalHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue, UINT64 value)
+{
+    volatile LONG64 *pFence = (volatile LONG64 *)pQueue->ProgressFence;
+    LONG64 seen = *pFence;
+    while ((UINT64)seen < value)
+    {
+        LONG64 prior = InterlockedCompareExchange64(pFence, (LONG64)value, seen);
+        if (prior == seen)
+        {
+            ReportFenceSignaled(pQueue->Context->GetNode());
+            return;
+        }
+        seen = prior;
+    }
+    if ((UINT64)seen > value && !pQueue->FenceAhead)
+    {
+        pQueue->FenceAhead = TRUE;
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("hardware queue %p: progress fence already at %llu, past %llu\n", pQueue, (UINT64)seen, value));
+    }
 }
 
 void VioGpu3dAdapter::SuspendDoneLocked(_In_ VioGpu3dContext *pContext)
@@ -2246,8 +2264,7 @@ void VioGpu3dAdapter::CompleteHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue)
     if (last > pQueue->LastCompleted)
     {
         pQueue->LastCompleted = last;
-        WriteProgressFence(pQueue->ProgressFence, last);
-        ReportFenceSignaled(node);
+        SignalHwQueueLocked(pQueue, last);
     }
     if (pContext->HwOutstanding == 0)
     {
@@ -2295,8 +2312,7 @@ void VioGpu3dAdapter::AbortHwQueuesLocked(UINT node)
         if (pQueue->LastCompleted < pQueue->LastSubmitted)
         {
             pQueue->LastCompleted = pQueue->LastSubmitted;
-            WriteProgressFence(pQueue->ProgressFence, pQueue->LastCompleted);
-            ReportFenceSignaled(queueNode);
+            SignalHwQueueLocked(pQueue, pQueue->LastCompleted);
         }
         if (pQueue->Context->HwOutstanding == 0)
         {

@@ -49,7 +49,8 @@ display-only driver in `viogpu` stays as it is.
 - Hardware queues on nodes 2 to 63: `DxgkDdiSubmitCommandToHwQueue` hands each packet to the submit thread, which
   sends its commands at `PASSIVE_LEVEL` in the order the scheduler gave them. A packet completes once every fenced
   command it sent has signalled; the queue's progress fence then takes the value of its last completed packet, in
-  order, and `DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED` names the node. Node 2 reports
+  order, and `DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED` names the node. The fence only rises: one dxgkrnl already moved
+  past that value, as it does for a lost device, stays where it is. Node 2 reports
   `ContextSchedulingSupported`: `DxgkDdiSuspendContext` completes, with `DXGK_INTERRUPT_SUSPEND_CONTEXT_COMPLETED`,
   once the context's queues have nothing running.
 - An allocation's driver object comes from `DxgkCbAcquireHandleData`, released with `DxgkCbReleaseHandleData` when

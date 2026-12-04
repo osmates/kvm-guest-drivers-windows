@@ -426,7 +426,8 @@ class VioGpu3dHwQueue
 {
   public:
     VioGpu3dHwQueue(VioGpu3dContext *pContext, HANDLE hRuntime, volatile UINT64 *pProgressFence)
-        : Context(pContext), RuntimeHandle(hRuntime), ProgressFence(pProgressFence), LastSubmitted(0), LastCompleted(0)
+        : Context(pContext), RuntimeHandle(hRuntime), ProgressFence(pProgressFence), LastSubmitted(0), LastCompleted(0),
+          FenceAhead(FALSE)
     {
         InitializeListHead(&Pending);
         InitializeListHead(&Link);
@@ -440,6 +441,8 @@ class VioGpu3dHwQueue
     LIST_ENTRY Link;
     UINT64 LastSubmitted;
     UINT64 LastCompleted;
+    // Logged once: the fence was already past a value this driver signals.
+    BOOLEAN FenceAhead;
 };
 
 // The host-visible region: shared memory region 1, where the host maps blobs, at blob alignment.
@@ -643,6 +646,7 @@ class VioGpu3dAdapter final : IVioGpuPCI
   private:
     // With m_NodeLock held: what is done of a queue's packets, in order, and the suspends that waited for it.
     void CompleteHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue);
+    void SignalHwQueueLocked(_In_ VioGpu3dHwQueue *pQueue, UINT64 value);
     void AbortHwQueuesLocked(UINT node);
     void RemoveHwPacketsLocked(_In_ VioGpu3dHwQueue *pQueue);
     void SuspendDoneLocked(_In_ VioGpu3dContext *pContext);
