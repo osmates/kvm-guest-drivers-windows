@@ -38,8 +38,8 @@ loads vkd3d-proton from a DLL of its own beside it, for Direct3D 12 only: `viogp
 ## How it works
 
 - `OpenAdapter10_2` asks the kernel driver for its adapter info (`DXGKQAITYPE_UMDRIVERPRIVATE`,
-  `shared/viogpu3d_uapi.h`) and takes the adapter only with the tag, 3D, the host-visible region and the Venus
-  capability set.
+  `shared/viogpu3d_uapi.h`) and takes the adapter only with the tag and the Venus capability set, which the kernel
+  driver reports only with blobs, context init and the host-visible region.
 - `CreateDevice` loads the Venus ICD of its own architecture from this DLL's own folder by path and makes a Vulkan
   instance with `VkD3DDDICallbacksMESA` (Mesa merge request 38731): the runtime's adapter and device handles and
   callbacks, so Venus makes its contexts, allocations and submissions through the runtime, not `D3DKMT*`. DXVK takes
@@ -153,8 +153,8 @@ loads vkd3d-proton from a DLL of its own beside it, for Direct3D 12 only: `viogp
   for a fence the app signals from the CPU only after its present would hold each such present for that second. The
   companion wait and the buffer wait share one helper (`umd_context_mark_*`, `src/umd_vk.c`); every 600 waits the log
   has a `companion wait count:` or `buffer wait count:` line with their average and longest time and how many ran out
-  their second. Both Direct3D runtimes open their contexts on node 1 (`VIOGPU3D_NODE_RUNTIME`): the system node is
-  physical (`../README.md`).
+  their second. Both Direct3D runtimes open their contexts on node 8 (`VIOGPU3D_NODE_RUNTIME`): the system node is
+  physical, and the graphics node runs Venus's hardware queue (`../README.md`).
 - Heaps and committed resources with no shared surface get a kernel allocation that names no memory
   (`VIOGPU3D_ALLOCATE_EMPTY_TAG` of `shared/viogpu3d_uapi.h`), because the runtime answers `SetResidencyPriority`
   itself and refuses an object without an allocation.
@@ -244,7 +244,9 @@ Tools/build-macos.sh --d3d-umd --venus-icd <aarch64 Mesa build>/src/virtio/vulka
 - Needs three Mesa builds of the `venus-windows` branch of github.com/osmates/mesa, each configured with
   `-Dvulkan-icd-dir=bin` and the same other options: for aarch64-w64-mingw32, for arm64ec-w64-mingw32 with the Meson
   CPU family `aarch64`, and for i686-w64-mingw32. The package build links the first two into one ARM64X
-  `vulkan_virtio.dll` and checks they link the same objects with the same flags.
+  `vulkan_virtio.dll` and checks they link the same objects with the same flags. The x64 package (`--arch x64`) takes
+  an x86_64-w64-mingw32 build and the i686 one, builds DXVK, Triton, the driver and vkd3d-proton for x86_64 and i686,
+  and writes `viogpu3d/umd/objfre_win11_amd64`.
 - Output in `viogpu3d/umd/objfre_win11_arm64`: `viogpu3d_umd.dll` and `viogpu3d_umd_x86.dll` with their `.pdb`
   files, `viogpu3d_vkd3d.dll` and `viogpu3d_vkd3d_x86.dll`; `triton_null.dll` (ARM64X) and `triton_null_x86.dll`,
   Triton linked with the null backend to show Triton needs nothing else; one folder per target with its DXVK build,
@@ -301,7 +303,7 @@ A Windows 11 guest on OSMates' accelerated GPU, the driver's lines collected fro
 - The Direct3D 10 and 11 runtime and the Direct3D 12 runtime open the adapter through this driver: `OpenAdapter10_2`
   and `OpenAdapter12` log the LUID and capability sets `0x16` (Venus among them); Triton offers its versions; the
   driver loads `vulkan_virtio.dll` and `viogpu3d_vkd3d.dll` from the driver store folder, and their `_x86` builds in
-  x86 processes. The Direct3D 12 runtime takes the version Triton offers from this WDDM 2.0 kernel driver.
+  x86 processes. The Direct3D 12 runtime took the version Triton offers from the kernel driver while it was WDDM 2.0.
 - x64 and x86 processes, both APIs: the x64 runtimes take the ARM64EC view of `UserModeDriverName`'s DLL, the WOW64
   ones `UserModeDriverNameWow`'s, and Venus maps its memory in a 32-bit process.
 - Venus's contexts need the kernel driver's nodes to report `GpuMmuSupported` (from a restart of Windows on), and its

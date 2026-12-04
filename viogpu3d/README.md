@@ -6,24 +6,21 @@ display-only driver in `viogpu` stays as it is.
 
 ## Status
 
-- Compiled for Windows 11 ARM64 with clang and lld-link through `Tools/build-macos.sh`. Not built with MSVC yet.
-- Run in a Windows 11 guest on OSMates' accelerated GPU (2026-11-18): the driver starts (problem code 0) and dxgkrnl
-  reports the adapter as render and display, WDDM 2.0, GpuMmu. Direct3D 11 and 12 devices run on it through DXVK,
-  vkd3d-proton and Venus in ARM64, x64 and x86 processes, and a Direct3D 11 draw into a texture reads back right. With
-  a host that has OSMates' next KosmicKrisp (osmates/mesa `kk-linear-color-attachment`), Windows puts the desktop on
-  this adapter at the host's 2880 x 1800 from boot on (2026-11-19): the lock screen and the signed-in desktop show on
-  the Mac's screen, DWM composes on Venus, a Direct3D 11 and a Direct3D 12 window present 600 frames each, and D3D9
-  apps that ask for D3D9On12 get a HAL device on this adapter.
+- Compiled for Windows 11 ARM64 and x64 with clang and lld-link through `Tools/build-macos.sh`. Not built with MSVC yet.
+- WDDM 2.9 with hardware queues since 2026-12-04, so that Mesa's Venus ICD of merge request 38731 runs unchanged; not
+  run in a guest yet. Before that, WDDM 2.0, run in Windows 11 ARM64 guests on OSMates' accelerated GPU: the desktop
+  on this adapter at the host's size from boot on, DWM composing on Venus, Direct3D 11 and 12 windows presenting in
+  ARM64, x64 and x86 processes, D3D9 apps through D3D9On12.
 - dxgkrnl fails the adapter after a successful start, code 43, when its software key has no `UserModeDriverName`
   (`Microsoft-Windows-DxgKrnl-Admin` event 549, "Object Name not found", `StartAdapter_AddAdapterFailed`). So the
   package always carries the Direct3D driver, and the build refuses to pack it without the Direct3D driver's DLLs,
   which come from this or an earlier `--d3d-umd`.
-- The package carries Mesa's Venus Vulkan driver, cross-built with llvm-mingw: `vulkan_virtio.dll` (ARM64X, for
-  ARM64 and x64 processes, named by `VulkanDriverName`) and `vulkan_virtio_x86.dll` (named by
-  `VulkanDriverNameWow`). And the Direct3D 10, 11 and 12 user-mode driver of `umd/`: `viogpu3d_umd.dll` (ARM64X,
-  named by `UserModeDriverName`) and `viogpu3d_umd_x86.dll` (named by `UserModeDriverNameWow`), with vkd3d-proton
-  beside them as `viogpu3d_vkd3d.dll` and `viogpu3d_vkd3d_x86.dll`. Windows loads them from the driver store in
-  ARM64, x64 and x86 processes; what works and what fails after that: `umd/README.md`.
+- The package carries Mesa's Venus Vulkan driver, cross-built with llvm-mingw, named by `VulkanDriverName` and
+  `VulkanDriverNameWow`, and the Direct3D 10, 11 and 12 user-mode driver of `umd/`, named by `UserModeDriverName` and
+  `UserModeDriverNameWow`, with vkd3d-proton beside it. On ARM64 the 64-bit DLLs are ARM64X, for ARM64 and x64
+  processes; on x64 they are x64. The `_x86` DLLs serve x86 processes. What works and what fails: `umd/README.md`.
+- WDDM 2.9 needs Windows 11 or Windows Server 2022. No Windows 10 client release has it, so the Win10 package
+  starts only on Server 2022.
 
 ## Device
 
@@ -38,48 +35,57 @@ display-only driver in `viogpu` stays as it is.
 
 ## Model
 
-- WDDM 2.0 with GPU virtual addressing (GpuMmu). The page tables are written by the CPU, in the implicit system
-  memory segment (segment 0), one page each, as `DXGK_PAGE_TABLE_LEVEL_DESC` documents for that segment: two levels
-  of 256 entries and a root of 16 over 32 bits. The device never reads a GPU virtual address: it addresses memory by
-  resource. The driver allocates no contiguous memory for them, so a start never fails for want of it. VidMm makes
-  and fills them through `UPDATE_PAGE_TABLE`, which logs each update; `DxgkDdiSetRootPageTable` keeps the root it
-  gets on the context and logs it, though no boot has called it yet (2026-11-19).
+- WDDM 2.9 with GPU virtual addressing (GpuMmu) and software scheduling. The page tables are written by the CPU, in
+  the implicit system memory segment (segment 0), one page each, as `DXGK_PAGE_TABLE_LEVEL_DESC` documents for that
+  segment: two levels of 256 entries and a root of 16 over 32 bits. The device never reads a GPU virtual address: it
+  addresses memory by resource. VidMm makes and fills them through `UPDATE_PAGE_TABLE`.
 - One segment: a 1 GiB aperture of system memory.
-- 64 nodes: 0 for the system, 1 for Venus, 2 for paging, 3 to 63 for Venus rings 0 to 60. Mesa's Venus ICD opens
-  one virtual context a ring on nodes 3 to 63, and the Direct3D drivers open their present and queue contexts on node
-  1 (`VIOGPU3D_NODE_RUNTIME`, `shared/viogpu3d_uapi.h`). Every node but the system's reports `GpuMmuSupported`:
-  without it dxgkrnl refuses every virtual context with `STATUS_INVALID_PARAMETER` before the driver sees it, and takes
-  the change only after a restart of Windows, not of the device. The system node runs in physical mode, so CDD's
-  context there gets the documented allocation list in `DxgkDdiPresent` (below).
+- 64 nodes, numbered by engine as the ICD's interface numbers them: 0 the blit node, the system's, in physical mode,
+  so CDD's context there gets the documented allocation list in `DxgkDdiPresent` (below); 1 paging; 2 graphics, where
+  the ICD makes its hardware queue context; 3 to 63 others. The Direct3D drivers open their present and queue
+  contexts on node 8 (`VIOGPU3D_NODE_RUNTIME`, `shared/viogpu3d_uapi.h`), apart from the hardware queue node. Every
+  node but the system's reports `GpuMmuSupported`: without it dxgkrnl refuses every virtual context with
+  `STATUS_INVALID_PARAMETER` before the driver sees it.
+- Hardware queues on nodes 2 to 63: `DxgkDdiSubmitCommandToHwQueue` hands each packet to the submit thread, which
+  sends its commands at `PASSIVE_LEVEL` in the order the scheduler gave them. A packet completes once every fenced
+  command it sent has signalled; the queue's progress fence then takes the value of its last completed packet, in
+  order, and `DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED` names the node. Node 2 reports
+  `ContextSchedulingSupported`: `DxgkDdiSuspendContext` completes, with `DXGK_INTERRUPT_SUSPEND_CONTEXT_COMPLETED`,
+  once the context's queues have nothing running.
 - An allocation's driver object comes from `DxgkCbAcquireHandleData`, released with `DxgkCbReleaseHandleData` when
-  the call is done. dxgkrnl answers `DxgkCbGetHandleData` with NULL to a WDDM 2.0 driver (DxgKrnl event 494, "WDDM2
-  driver calls WDDM1.x DDI!"), which failed every `DxgkDdiOpenAllocation`, so the creation of every allocation.
-- A DMA buffer completes once every fenced command it sent has signalled, in the order the scheduler gave them.
+  the call is done. dxgkrnl answers `DxgkCbGetHandleData` with NULL to a WDDM 2.x driver (DxgKrnl event 494, "WDDM2
+  driver calls WDDM1.x DDI!").
+- A DMA buffer of a legacy context completes once every fenced command it sent has signalled, in the order the
+  scheduler gave them.
 - One Venus context of the driver's own, made at start, which gets no Venus command: its blobs are plain shared
   memory on the host.
 - Preemption only between DMA buffers: a preemption is reported once the node has nothing left.
 - A GPU timeout resets its node alone (`SupportPerEngineTDR`, each node its own engine group). The host already has
-  every command of the node's DMA buffers, so `DxgkDdiResetEngine` aborts all of them and reports the last as the last
-  aborted fence: per the WDK, dxgkrnl resubmits the buffers after that fence, which would send the host their commands
-  twice, and puts the device of the buffer at that fence in the error state.
+  every command of the node's DMA buffers and packets, so `DxgkDdiResetEngine` aborts all of them, reports the last
+  DMA buffer as the last aborted fence and moves each hardware queue's progress fence of that node to what was
+  submitted.
 
 ## Interface for user-mode drivers
 
 `shared/viogpu3d_uapi.h` is the interface of Mesa's Venus driver for Windows (`src/virtio/virtio-gpu/wddm_hw.h`,
-merge request 38731): the same tags and layouts.
+merge request 38731 as of 2026-11-30): the same tags, layouts and engine numbers.
 
-- `DXGKQAITYPE_UMDRIVERPRIVATE`: the adapter's LUID, capability sets, 3D and host-visible region.
+- `DXGKQAITYPE_UMDRIVERPRIVATE`: the adapter's LUID, capability sets and DRM context (none). The Venus bit is set only
+  when blobs, context init and the host-visible region are there as well.
+- Contexts: the ICD makes one context with a hardware queue on the graphics node, and on the paging node
+  synchronization-only contexts.
 - Escapes: `CAPSET`, `CONTEXT_INIT` (on a device), `RESOURCE_INFO`, `BLOB_MAP` and its unmap, `EXEC_BUF` (on a
   context, returns the fence). `BLOB_MAP` maps with `DxgkCbMapMemory`, and for a 32-bit process with
   `MmMapLockedPagesSpecifyCache`, which maps into its own 32-bit range: a WOW64 process reads only the low half of
   the pointer. A 32-bit process that still gets a view past 4 GiB gets the map refused.
 - Allocation private data: `ALLOCATE_BLOB` of `HOST3D` memory, and `ALLOCATE_3D`. The resource id and, for a blob,
-  its real size come back. A blob's size is rounded up to the device's blob alignment, 16 KiB on a Mac host.
+  its real size come back. A blob's size is rounded up to the device's blob alignment, 16 KiB on a Mac host. A blob
+  the host refuses is logged with the process id, its context's name (the ICD names it after the process), the memory
+  id and the size.
 - Resource private data: `CREATE_RESOURCE`, and a `SUBMIT` command that the host runs before it makes the blob.
-- Submissions on virtual contexts: `SUBMIT`, `FENCE` (waits for an `EXEC_BUF` fence), `TRANSFER_TO_HOST`,
-  `TRANSFER_FROM_HOST` and `NOP`.
-- Not there: hardware queues (the ICD then opens a context per ring; merge request 38731 alone has to be built
-  without `HW_CONTEXT`), `RESOURCE_BUSY`, `BLIT_INIT`, guest memory blobs.
+- Submissions, on hardware queues and on legacy virtual contexts: `SUBMIT`, `FENCE` (waits for an `EXEC_BUF` fence),
+  `TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` and `NOP`.
+- Not there: `RESOURCE_BUSY`, `BLIT_INIT`, guest memory blobs.
 - OSMates' own: `VIOGPU3D_SURFACE`, a surface's record after `VIRTIO_WDDM_CREATE_ALLOCATION` in the allocation's
   private data. The user-mode driver writes it for its shared textures, this driver for its own surfaces, and a
   process that opens an allocation reads what it is from it.
@@ -120,7 +126,7 @@ merge request 38731): the same tags and layouts.
 
 ## Display
 
-- One scanout, at sizes up to 8184 a side and 16,777,216 pixels: a 5K screen's 5120 x 2880 fits.
+- One scanout, at sizes up to 8184 a side and 16,777,216 pixels, so 5120 x 2880.
 - The VidPN: target modes of every listed size at 60 Hz with the active size equal to the total size, the host's
   display size preferred, only the pinned source's size once a source is pinned, and the other way round; identity and
   centered scaling (the same thing at equal sizes) and identity rotation, since the scanout shows the source as it is.
@@ -129,12 +135,14 @@ merge request 38731): the same tags and layouts.
   `DxgkDdiEnumVidPnCofuncModality` and `DxgkDdiCommitVidPn` log the paths, pins and mode counts they saw;
   `DxgkDdiRecommendMonitorModes`, `DxgkDdiUpdateActiveVidPnPresentPath`, `DxgkDdiQueryChildStatus`,
   `DxgkDdiSetVidPnSourceVisibility` and each new source address log one line.
-- The flip thread reports `DXGK_INTERRUPT_CRTC_VSYNC` every 16 ms while `DxgkDdiControlInterrupt` has it on, and
-  each `DxgkDdiControlInterrupt` call is logged. dxgkrnl turns it on and off for this adapter from a few seconds after
-  start, before any VidPN is committed (measured 2026-11-18).
-- Modes come from `GET_DISPLAY_INFO` and the EDID, read by data block as viogpudo now does. The host's display size
-  is the custom mode from start on; the framebuffer memory is then sized for the largest mode, and a later, larger
-  display waits for the next start.
+- Vsync at the 60 Hz the modes report: the flip thread wakes at fixed times from its first vsync on a high resolution
+  timer (`ExAllocateTimer` with `EX_TIMER_HIGH_RESOLUTION`), applies a pending flip and reports
+  `DXGK_INTERRUPT_CRTC_VSYNC` while `DxgkDdiControlInterrupt` has it on. A wake late by a whole period drops the
+  vsyncs it missed. Every 600 vsyncs it logs their mean and longest interval, how many came over 1.5 periods apart and
+  how many were dropped. The device gives no present feedback: the host completes `RESOURCE_FLUSH` at once.
+- Modes come from `GET_DISPLAY_INFO` and the EDID, read by data block as viogpudo now does. The host's display size is
+  the custom mode. The framebuffer, for the system display before DWM's primaries exist, is sized for the largest
+  listed mode at start and grows, in whole MiB, when a larger mode is set.
 - A flip shows a 3D resource with `SET_SCANOUT` or a blob with `SET_SCANOUT_BLOB`, by the allocation: dxgkrnl gives
   these primaries segment 0 and address 0. No hardware cursor yet.
 - A flip whose present carries a `VIOGPU3D_FLIP_TRACE` as its private data (the user-mode driver's
@@ -148,36 +156,21 @@ merge request 38731): the same tags and layouts.
   `2b0fd564`, which adds `kk: Allow linear 2D color attachments` and `kk: Emit fcanonicalize` to main's Mesa pin;
   Direct3D 12 graphics pipelines need the second (`umd/README.md`). Measured with a host app that has both, not with
   main's.
-- CDD's boot blts (2026-11-19): with the system node in virtual mode its first four blts (full screen, its shadow
-  surface to the primary) failed with `STATUS_INVALID_HANDLE` and dxgkrnl logged "PresentFromCdd ... failed" for
-  each; with the node physical and the shadow surface in segment 0, none failed, but the copy had no CPU view. With
-  the node physical and CPU surfaces accessed physically, VidMm maps the shadow surface (2880 x 1800, 5063 pages) into
-  the aperture at its first page with one map, the boot's four blts name it in segment 1 at the aperture's base, no
-  "PresentFromCdd" failure is logged and the work thread copies it. VidMm unmaps it about four seconds later. Not
-  measured: CDD's blts after that unmap (a DWM restart, GDI reading the screen) and blts of staging surfaces, which
-  have a CPU view only if VidMm maps them again. A live install of a package with the node split over one without it,
-  and over another with it, gave `VIDEO_TDR_TIMEOUT_DETECTED` live dumps (0x117) while the device restarted; installs
-  on the 2D driver and the boots and apps after gave none.
+- CDD's blts after VidMm unmaps the shadow surface (a DWM restart, GDI reading the screen) and blts of staging
+  surfaces, which have a CPU view only if VidMm maps them again: not measured.
 - After a node reset the device put in the error state is the one that queued the node's last DMA buffer, which need
-  not be the one whose stream timed out. Node 1 carries DWM's present and queue contexts with every Direct3D
+  not be the one whose stream timed out. Node 8 carries DWM's present and queue contexts with every Direct3D
   process's, so a timeout there can take DWM's device. Not measured.
-- dxgkrnl logs "The root page directory is not set" on the DMA packets of processes that map no GPU virtual address
-  (Venus maps none), and refuses Venus's hardware queue context while the driver reports WDDM 2.0 ("the driver WDDM
-  version is < 2.5"); Venus then opens a context per ring.
 - Basic Display drives the firmware's framebuffer from a root device of its own beside this adapter, as beside
   viogpudo. OSMates' guest agent has Windows show the GPU's output alone (its `display` command at the first logon,
-  `display/set` when the host sets the display), which Windows keeps in its display configuration database: with that
-  entry Windows shows one display, this adapter's, at boot and after a sign-in. With no entry for the monitors it
-  extends the desktop onto Basic Display's output at boot, until the agent's next `display/set` (measured 2026-11-19).
-  No documented DDI or callback retires that Basic Display or chooses Windows' topology.
+  `display/set` when the host sets the display), which Windows keeps in its display configuration database. No
+  documented DDI or callback retires that Basic Display or chooses Windows' topology.
 - A D3D9 DDI. D3D9 lists this adapter now that it drives the display, and a HAL device fails with
-  `D3DERR_NOTAVAILABLE`; apps that call `Direct3DCreate9On12` get a HAL device through D3D9On12 (2026-11-19).
-- Another process opening the surfaces above through Venus, and CDD's blts into the primary once DWM runs: not
-  measured on their own; the screen shows DWM's flips of its own buffers.
-- Hardware queues and the GPU's own scheduling.
+  `D3DERR_NOTAVAILABLE`; apps that call `Direct3DCreate9On12` get a HAL device through D3D9On12.
+- The GPU's own scheduling (hardware scheduling, WDDM 2.7).
 - After a power transition the host has lost its contexts and resources; the driver does not report a lost device
   yet.
-- Several scanouts, HDR (WDDM 2.7), the hardware cursor.
+- Several scanouts, HDR, the hardware cursor.
 
 ## Building
 
@@ -188,7 +181,9 @@ and a stamped INF in `viogpu3d/Install/Win11/ARM64`, with the Vulkan drivers of 
 `venus-windows` branch of github.com/osmates/mesa, for `aarch64-w64-mingw32`, `arm64ec-w64-mingw32` and
 `i686-w64-mingw32`, configured with `-Dvulkan-icd-dir=bin` (`--venus-icd`, `--venus-icd-arm64ec`, `--venus-icd-x86`),
 and vkd3d-proton from the `umd/vkd3d-proton` submodule, and writes the licence notices of the third-party code in
-them, with where vkd3d-proton's source is (`umd/README.md`). The catalog is made on Windows with Inf2Cat.
+them, with where vkd3d-proton's source is (`umd/README.md`). With `--arch x64` it builds the x64 package in
+`viogpu3d/Install/Win11/amd64`, with `--venus-icd` naming an `x86_64-w64-mingw32` Mesa build and no ARM64EC one. The
+catalog is made on Windows with Inf2Cat.
 
 ## Credits
 
@@ -196,5 +191,5 @@ them, with where vkd3d-proton's source is (`umd/README.md`). The catalog is made
 - viogpu3d of pull request 943 by Max R: the VidPN code here and the shape of the driver.
 - The plan for a separate 3D directory: the virtio-win maintainers on pull request 943.
 - The user-mode interface: Mesa merge request 38731.
-- What dxgkrnl asks of a WDDM 2.0 driver without GPU page tables of its own (the segments and queries it needs before
+- What dxgkrnl asks of a WDDM 2.x driver without GPU page tables of its own (the segments and queries it needs before
   it starts the adapter): the notes in the Yttrium driver's sources. No code of it is used here.
