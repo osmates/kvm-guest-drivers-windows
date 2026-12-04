@@ -126,7 +126,7 @@ class VioGpuVidPN
                             _In_ INT PositionX,
                             _In_ INT PositionY);
 
-    void Flip();
+    BOOLEAN Flip();
     static void FlipThread(void *ctx);
     void VsyncLoop();
     static EXT_CALLBACK VsyncTimerCallback;

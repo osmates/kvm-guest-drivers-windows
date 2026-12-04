@@ -139,8 +139,9 @@ merge request 38731 as of 2026-11-30): the same tags, layouts and engine numbers
 - Vsync at the 60 Hz the modes report: the flip thread wakes at fixed times from its first vsync on a high resolution
   timer (`ExAllocateTimer` with `EX_TIMER_HIGH_RESOLUTION`), applies a pending flip and reports
   `DXGK_INTERRUPT_CRTC_VSYNC` while `DxgkDdiControlInterrupt` has it on. A wake late by a whole period drops the
-  vsyncs it missed. Every 600 vsyncs it logs their mean and longest interval, how many came over 1.5 periods apart and
-  how many were dropped. The device gives no present feedback: the host completes `RESOURCE_FLUSH` at once.
+  vsyncs it missed. Every 600 vsyncs it logs their mean and longest interval, how many came over 1.5 periods apart,
+  how many were dropped and how many it reported, none while dxgkrnl has the interrupt off. The device gives no
+  present feedback: the host completes `RESOURCE_FLUSH` at once.
 - Modes come from `GET_DISPLAY_INFO` and the EDID, read by data block as viogpudo now does. The host's display size is
   the custom mode. The framebuffer, for the system display before DWM's primaries exist, is sized for the largest
   listed mode at start and grows, in whole MiB, when a larger mode is set.

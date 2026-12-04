@@ -2361,13 +2361,13 @@ void VioGpuVidPN::SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres)
     SetVideoModeInfo(m_CustomModeIndex, &tmpModeInfo);
 }
 
-void VioGpuVidPN::Flip()
+BOOLEAN VioGpuVidPN::Flip()
 {
     PAGED_CODE();
 
     if (!m_pAdapter->IsDriverActive())
     {
-        return;
+        return FALSE;
     }
 
     if (InterlockedExchange(&m_shouldFlip, 0))
@@ -2385,7 +2385,7 @@ void VioGpuVidPN::Flip()
     // dxgkrnl turns the vsync interrupt on with DxgkDdiControlInterrupt when it waits for one.
     if (InterlockedCompareExchange(&m_vsyncEnabled, 0, 0) == 0)
     {
-        return;
+        return FALSE;
     }
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt;
     RtlZeroMemory(&interrupt, sizeof(interrupt));
@@ -2395,6 +2395,7 @@ void VioGpuVidPN::Flip()
     interrupt.CrtcVsync.PhysicalAddress = m_sourceAddress;
 
     m_pAdapter->NotifyInterrupt(&interrupt, true);
+    return TRUE;
 }
 
 void VioGpuVidPN::ShowAllocation(UINT scanout, VioGpu3dAllocation *pAllocation)
@@ -2457,7 +2458,7 @@ void VioGpuVidPN::VsyncLoop()
     ULONGLONG index = 0;
     ULONGLONG lastWake = start;
     ULONGLONG sum = 0, longest = 0;
-    UINT ticks = 0, late = 0, dropped = 0;
+    UINT ticks = 0, late = 0, dropped = 0, reported = 0;
     while (!m_shouldFlipStop)
     {
         index++;
@@ -2476,6 +2477,8 @@ void VioGpuVidPN::VsyncLoop()
             {
                 LARGE_INTEGER timeout;
                 timeout.QuadPart = -(LONGLONG)(2 * period);
+                // A timer that fired after an earlier wait ran out must not end this one early.
+                KeClearEvent(&tick);
                 ExSetTimer(timer, -(LONGLONG)(due - now), 0, NULL);
                 KeWaitForSingleObject(&tick, Executive, KernelMode, FALSE, &timeout);
             }
@@ -2499,12 +2502,15 @@ void VioGpuVidPN::VsyncLoop()
         {
             late++;
         }
-        Flip();
+        if (Flip())
+        {
+            reported++;
+        }
         if (++ticks == VIOGPU3D_VSYNC_REPORT_TICKS)
         {
             DbgPrint(TRACE_LEVEL_WARNING,
                      ("vsync: %u ticks at %u Hz, mean %llu.%02llu ms, longest %llu.%02llu ms, %u over 1.5 periods, "
-                      "%u dropped\n",
+                      "%u dropped, %u reported\n",
                       ticks,
                       VIOGPU3D_REFRESH_HZ,
                       sum / ticks / 10000,
@@ -2512,8 +2518,9 @@ void VioGpuVidPN::VsyncLoop()
                       longest / 10000,
                       longest % 10000 / 100,
                       late,
-                      dropped));
-            ticks = late = dropped = 0;
+                      dropped,
+                      reported));
+            ticks = late = dropped = reported = 0;
             sum = longest = 0;
         }
     }
