@@ -32,8 +32,8 @@ UMD_NOTICES=viogpu3d_umd_notices.txt
 # branch is the release below with the fork's commits on top.
 VKD3D_URL=https://github.com/osmates/vkd3d-proton
 VKD3D_BRANCH=osmates
-VKD3D_RELEASE=v3.1
-VKD3D_RELEASE_COMMIT=4522cc1a8b1347f1ab1b0f7b14a23ed9444d95d1
+VKD3D_RELEASE=v3.2
+VKD3D_RELEASE_COMMIT=16ff748bd71a8662ac993fdf66f79370357608c4
 VKD3D_UPSTREAM_URL=https://github.com/HansKristian-Work/vkd3d-proton
 # The fork's options for the driver: vkd3d-proton.dll with the vkd3d.h API, and no D3DKMT call.
 VKD3D_OPTIONS=(-Denable_library=true -Denable_d3dkmt=false)
@@ -836,6 +836,7 @@ cpp = '${mingw}/${triple}-clang++'
 ar = '${mingw}/${triple}-llvm-ar'
 strip = '${mingw}/${triple}-strip'
 widl = '${mingw}/${triple}-widl'
+windres = '${mingw}/${triple}-windres'
 pkg-config = '/usr/bin/false'
 glslang = '${glslang}'
 

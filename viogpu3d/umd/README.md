@@ -173,23 +173,25 @@ loads vkd3d-proton from a DLL of its own beside it, for Direct3D 12 only: `viogp
 
 ## DXVK
 
-- `dxvk` is a submodule of OSMates' DXVK fork, github.com/osmates/dxvk branch `osmates` (zlib): anonymix007's branch
-  `umd` at `fd4bee93fd0f`, which builds DXVK for a driver behind the `DXVK_BUILD_UMD` define (an imported instance,
-  no WSI, no global instance, no swapchain), and three commits on it: a meson `umd` option that builds static D3D11
-  and DXGI libraries, the entry points of `src/d3d11/d3d11_umd.h` (`DXVKUmdCreateFactory`, `DXVKUmdCreateTexture2D`)
-  with linear scanout textures, and GDI interop, keyed mutexes and NT handle sharing built out under the option, so
-  the driver imports no `D3DKMT*` function. A fourth, in the umd build's extension provider: it asks for
-  `VK_EXT_image_drm_format_modifier` only on a device that lists it (Venus on a Mac host does not, and the device
-  then failed to create). A fifth: a umd build shares an image on a device without `VK_KHR_external_memory_win32` all
-  the same, with its dedicated, exportable allocation, since above the driver the runtime shares the resource, not a
-  Win32 handle (Venus offers the extension only on a host with `VK_EXT_external_memory_dma_buf`; a Mac host has none).
-  It still chains the KMT handle types into the image and its allocation, and for an open
-  `VkImportMemoryWin32HandleInfoKHR` with a placeholder handle, which is outside Vulkan's valid usage on such a device
-  (`VUID-VkImageCreateInfo-pNext-00990`, `VUID-VkExportMemoryAllocateInfo-handleTypes-00656`). It works because
-  Venus's Windows path takes them: it rewrites the handle types to its renderer's (none on a Mac host), makes or opens
-  the blob of an allocation by the `VkD3DDDI*MESA` struct it carries, and takes an allocation with
-  `VkImportMemoryWin32HandleInfoKHR` as an import (`vn_device_memory.c`, `vn_image.c`). The driver finds those
-  allocations by the same structs (`src/umd_vk_chain.c`). A build without the `umd` option is unchanged by them.
+- `dxvk` is a submodule of OSMates' DXVK fork, github.com/osmates/dxvk branch `osmates` (zlib): upstream's `master`
+  after `v3.2` with anonymix007's branch `umd` on it, as of `086cea5b0008`: the commit that builds DXVK for a driver
+  behind the `DXVK_BUILD_UMD` define (an imported instance, no WSI, no global instance, no swapchain), frame boundaries
+  on the primaries a submission wrote, and `D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE` textures as primaries. On those,
+  three commits: a meson `umd` option that builds static D3D11 and DXGI libraries, the entry points of
+  `src/d3d11/d3d11_umd.h` (`DXVKUmdCreateFactory`, `DXVKUmdCreateTexture2D`) with linear scanout textures, and GDI
+  interop, keyed mutexes and NT handle sharing built out under the option, so the driver imports no `D3DKMT*` function.
+  A fourth, in the umd build's extension provider: it asks for `VK_EXT_image_drm_format_modifier` only on a device that
+  lists it (Venus on a Mac host does not, and the device then failed to create). A fifth: a umd build shares an image on
+  a device without `VK_KHR_external_memory_win32` all the same, with its dedicated, exportable allocation, since above
+  the driver the runtime shares the resource, not a Win32 handle (Venus offers the extension only on a host with
+  `VK_EXT_external_memory_dma_buf`; a Mac host has none). It still chains the KMT handle types into the image and its
+  allocation, and for an open `VkImportMemoryWin32HandleInfoKHR` with a placeholder handle, which is outside Vulkan's
+  valid usage on such a device (`VUID-VkImageCreateInfo-pNext-00990`,
+  `VUID-VkExportMemoryAllocateInfo-handleTypes-00656`). It works because Venus's Windows path takes them: it rewrites
+  the handle types to its renderer's (none on a Mac host), makes or opens the blob of an allocation by the
+  `VkD3DDDI*MESA` struct it carries, and takes an allocation with `VkImportMemoryWin32HandleInfoKHR` as an import
+  (`vn_device_memory.c`, `vn_image.c`). The driver finds those allocations by the same structs (`src/umd_vk_chain.c`). A
+  build without the `umd` option is unchanged by them.
 - The build runs DXVK's meson three times on that copy: aarch64-w64-mingw32, arm64ec-w64-mingw32 and
   i686-w64-mingw32. ARM64EC gets the CPU family `aarch64`: its code is ARM64 code, and DXVK's own ARM64EC paths key on
   `__arm64ec__`.
@@ -197,7 +199,7 @@ loads vkd3d-proton from a DLL of its own beside it, for Direct3D 12 only: `viogp
 ## vkd3d-proton
 
 - `vkd3d-proton` is a submodule of OSMates' vkd3d-proton fork, github.com/osmates/vkd3d-proton branch `osmates`
-  (LGPL-2.1): upstream's `v3.1` release, `4522cc1a8b13`, and three commits on it, none of which changes a build or
+  (LGPL-2.1): upstream's `v3.2` release, `16ff748bd71a`, and three commits on it, none of which changes a build or
   a caller that does not ask for it:
   - a meson `enable_library` option that builds `vkd3d-proton.dll`, which exports the API of `include/vkd3d.h`
     (`vkd3d_create_instance` takes a `vkGetInstanceProcAddr`) and nothing else, where the stock `d3d12core.dll`
@@ -206,7 +208,7 @@ loads vkd3d-proton from a DLL of its own beside it, for Direct3D 12 only: `viogp
   - `vk_instance_create_info_next` in `vkd3d_instance_create_info`, chained to the `VkInstanceCreateInfo` of the
     instance (NULL keeps the old behaviour): this driver's `VkD3DDDICallbacksMESA` goes there, the device's own
     struct, which Venus keeps and writes to.
-- The build takes the submodule at the commit this tree records, on top of `v3.1`, its own submodules at the commits
+- The build takes the submodule at the commit this tree records, on top of `v3.2`, its own submodules at the commits
   it records. It refuses changes no commit holds; `VKD3D_ALLOW_CHANGES=1` builds them anyway, and the notices then
   call the DLLs a test build.
 - The build runs vkd3d-proton's own meson twice, for ARM64X (as its own `build-arm64x.txt`: the ARM64EC compiler with
@@ -440,7 +442,7 @@ A Windows 11 guest on OSMates' accelerated GPU, the driver's lines collected fro
 - `dxvk/subprojects/dxbc-spirv/`, linked into the DLLs with DXVK: MIT, Philip Rebohle, its `LICENSE`.
 - `vkd3d-proton/`, in `viogpu3d_vkd3d.dll` and `viogpu3d_vkd3d_x86.dll`: LGPL-2.1, the vkd3d-proton project authors,
   its `LICENSE` and `COPYING`, as DLLs of their own. It is a modified library (LGPL-2.1 section 2): the notices say
-  so, and list the fork's commits on top of `v3.1` with their dates and the files they change. Linked into them:
+  so, and list the fork's commits on top of `v3.2` with their dates and the files they change. Linked into them:
   dxil-spirv (MIT, Hans-Kristian Arntzen for Valve), dxbc-spirv (MIT, Philip Rebohle), and the files of vkd3d-proton
   and dxil-spirv that state another licence (MIT, BSD, public domain, Apache-2.0 or MIT), which the package build
   reads from ninja's dependency records of the two builds and quotes as each file states it. The notices name the
