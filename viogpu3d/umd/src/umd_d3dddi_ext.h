@@ -6,7 +6,7 @@
 #pragma once
 
 // The structs a D3D driver on Venus chains into Vulkan calls: Mesa's src/vulkan/util/vk_internal_d3dddi_ext.h
-// (merge request 38731), the same layouts. Include after the D3D DDI headers.
+// (merge request 38731 by anonymix007, under Mesa's MIT license), the same layouts. Include after the D3D DDI headers.
 
 #include "umd_vk_chain.h"
 

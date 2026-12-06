@@ -1,7 +1,8 @@
 /*
  * The interface between viogpu3d and its user-mode drivers.
  *
- * It is the one Mesa's Venus driver for Windows uses (src/virtio/virtio-gpu/wddm_hw.h, merge request 38731):
+ * It is the one Mesa's Venus driver for Windows uses (src/virtio/virtio-gpu/wddm_hw.h, merge request 38731 by
+ * anonymix007, under Mesa's MIT license):
  * the same tags, layouts and meanings, so that the Vulkan ICD built from that work drives this driver.
  *
  * Copyright (C) 2026 OSMates contributors
